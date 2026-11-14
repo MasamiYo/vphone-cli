@@ -279,9 +279,19 @@ struct FirmwarePatchSetCatalogTests {
         // The unsecure-cache gate stays out: the launchd.plist minimal edits is
         // signed and in the trust cache, so the stock launchd_cache_loader takes it.
         #expect(!plan.isEnabled(FirmwareRestoreImagePatchSet.launchdCacheLoader))
-        let bootChain = FirmwarePatchSetCatalog.minimalBootChainPatches
+        // SPTM's patch is for cloudOS 18 alone, so a 26.4 plan leaves it out.
+        let sptm = SPTMSecondaryCPUPatcher.patchIdentifier
+        let bootChain = FirmwarePatchSetCatalog.minimalBootChainPatches.subtracting([sptm])
         let allBootChain = Set(FirmwareBootChainPatchSet.manifest.patches.map(\.identifier))
-        #expect(bootChain.isSubset(of: allBootChain))
+        #expect(FirmwarePatchSetCatalog.minimalBootChainPatches.isSubset(of: allBootChain))
+        #expect(plan.skippedByVersion.contains(sptm))
+        let cloudOS18 = try VPhonePatchPlan.resolve(
+            preset: FirmwarePatchSetCatalog.minimalPreset,
+            patchSets: FirmwarePatchSetCatalog.bundled,
+            iOSBase: VPhoneVersion("18.5"),
+            cloudOS: VPhoneVersion("18.5"),
+        )
+        #expect(cloudOS18.enabled.intersection(allBootChain) == FirmwarePatchSetCatalog.minimalBootChainPatches)
         #expect(plan.enabled == restoreImage.subtracting([FirmwareRestoreImagePatchSet.launchdCacheLoader])
             .union(FirmwarePatchSetCatalog.minimalDeviceTreePatches).union(bootChain).union(researchBoard))
         // A stock LLB does not reach the kernel on an OpenAVB machine: iBEC and
@@ -868,6 +878,18 @@ struct FirmwarePatchSetCatalogTests {
     func `No bundled set is external, so root cfw install never loads a file`() {
         for preset in FirmwarePatchSetCatalog.builtInPresets {
             #expect(!preset.usesExternalPatchSets)
+        }
+    }
+
+    @Test
+    func `Trusted darwinOS is refused on iOS 27, where its first boot panics`() {
+        for version in ["27.0", "27.0.1", "27.2.1", "28.0"] {
+            let refusal = FirmwareRestoreImagePatchSet.trustedDarwinOSRefusal(iOSVersion: version)
+            #expect(refusal?.contains("iOS \(version)") == true)
+            #expect(refusal?.contains(FirmwareRestoreImagePatchSet.trustedDarwinOS) == true)
+        }
+        for version in ["26.5", "26.6.2", "18.6", "18.6.2"] {
+            #expect(FirmwareRestoreImagePatchSet.trustedDarwinOSRefusal(iOSVersion: version) == nil)
         }
     }
 }

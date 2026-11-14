@@ -3,19 +3,6 @@ import VphonedNative
 
 // MARK: - Clock
 
-enum ClockMethod: String, GuestMethod {
-    case timeClock = "time.clock"
-
-    var spec: MethodSpec {
-        switch self {
-        case .timeClock: MethodSpec(.optional("time", .number, "Mac time, seconds since 1970, above 978307200; the clock moves only if over 1 s off and automatic time is on"), .optional("automatic", .boolean, "Turn the guest automatic time setting on or off; applied before time"), summary: "Read the guest clock, sync it to the Mac time, or switch automatic time on or off.", result: [.required("automatic", .any),
-                                             .optional("changed", .boolean),
-                                             .optional("offset", .number),
-                                             .required("time", .number)])
-        }
-    }
-}
-
 /// The guest's wall clock, kept on the Mac's.
 ///
 /// A guest boots with the Mac's time, from the virtual RTC. Once timed has
@@ -88,7 +75,7 @@ extension GuestAPI {
     private static func setAutomaticClock(_ enabled: Bool) throws -> [String: Any] {
         var state = try clockState()
         guard let current = state["automatic"] as? Bool else {
-            throw GuestAPIError.operationFailed("CoreTime's automatic time setting is unavailable on this guest")
+            throw GuestAPIError.unavailable("CoreTime's automatic time setting is unavailable on this guest")
         }
         if current != enabled {
             guard vp_clock_set_automatic(enabled) == 0 else {
@@ -120,7 +107,7 @@ extension GuestAPI {
         for _ in 0 ..< clockOffers {
             switch vp_clock_offer(hostTime(), clockUncertainty) {
             case 0: break
-            case -1: throw GuestAPIError.operationFailed("CoreTime has no TMSetSourceTime on this guest")
+            case -1: throw GuestAPIError.unavailable("CoreTime has no TMSetSourceTime on this guest")
             default: throw GuestAPIError.operationFailed("timed did not take the time within 3 seconds")
             }
             // timed sets the clock on its own queue, a few milliseconds later.

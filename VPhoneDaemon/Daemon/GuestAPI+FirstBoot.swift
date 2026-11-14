@@ -5,26 +5,6 @@ import VphonedNative
 
 // MARK: - First-Boot Settle
 
-enum FirstBootMethod: String, GuestMethod {
-    case setupSettle = "setup.settle"
-
-    var spec: MethodSpec {
-        switch self {
-        case .setupSettle:
-            MethodSpec(.optional("timeout_s", .number, "Longest wait in seconds before returning settled false; clamped to the range", default: 90, min: 0, max: 110),
-                       .optional("poll_s", .number, "Seconds between checks; clamped to the range", default: 5, min: 1, max: 30),
-                       .optional("stable_polls", .number, "Consecutive unchanged checks required to count as settled; clamped to the range", default: 3, min: 2, max: 20), summary: "Wait until first-boot work (app staging, installd, data migration) settles or the timeout passes.", result: [.required("elapsed_s", .number),
-                                .required("poll_s", .number),
-                                .required("polls", .integer),
-                                .required("reasons", .array),
-                                .required("settled", .boolean),
-                                .required("signals", .object),
-                                .required("stable_polls", .integer),
-                                .required("timeout_s", .number)])
-        }
-    }
-}
-
 /// `setup.settle`: waits, read-only, until the guest's first-boot work has
 /// settled (`GuestFirstBootSettle` has the conditions), or until the timeout.
 /// A timeout is an answer, not an error: `settled: false` with the last
@@ -43,11 +23,11 @@ extension GuestAPI {
     static let settleMaximumTimeout = 110.0
 
     private static func waitForFirstBootSettle(_ params: [String: Any]) throws -> [String: Any] {
-        for key in ["timeout_s", "poll_s", "stable_polls"] where params[key] != nil && !(params[key] is NSNumber) {
-            throw GuestAPIError.invalidRequest("\(key) must be a number")
+        for key in ["timeout_ms", "poll_ms", "stable_polls"] where params[key] != nil && !(params[key] is NSNumber) {
+            throw GuestAPIError.invalidRequest("\(key) must be a number", hint: "Pass \(key) as a JSON number, not a string")
         }
-        let timeout = min(max(number(params, "timeout_s", default: 90), 0), settleMaximumTimeout)
-        let poll = min(max(number(params, "poll_s", default: 5), 1), 30)
+        let timeout = min(max(number(params, "timeout_ms", default: 90000) / 1000, 0), settleMaximumTimeout)
+        let poll = min(max(number(params, "poll_ms", default: 5000), 1000), 30000) / 1000
         let stablePolls = Int(min(max(number(params, "stable_polls", default: 3), 2), 20))
 
         let start = Date()
@@ -65,8 +45,12 @@ extension GuestAPI {
         let latest = samples[samples.count - 1]
         return [
             "settled": verdict.settled,
-            "elapsed_s": (Date().timeIntervalSince(start) * 10).rounded() / 10,
+            "elapsed_ms": (Date().timeIntervalSince(start) * 1000).rounded(),
             "polls": samples.count,
+            "timeout_ms": timeout * 1000,
+            "poll_ms": poll * 1000,
+            // The names in seconds before the millisecond ones, for older clients.
+            "elapsed_s": (Date().timeIntervalSince(start) * 10).rounded() / 10,
             "timeout_s": timeout,
             "poll_s": poll,
             "stable_polls": stablePolls,

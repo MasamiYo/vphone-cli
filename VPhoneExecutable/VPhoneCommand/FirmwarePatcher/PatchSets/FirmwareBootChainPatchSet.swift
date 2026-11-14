@@ -111,7 +111,7 @@ public enum FirmwareBootChainPatchSet {
             VPhonePatchDeclaration(
                 identifier: "llb-cfw-display_scale",
                 title: "LLB display scale",
-                summary: "Gives an iPad guest its own screen scale instead of the virtual phone's 3x.",
+                summary: "Gives a guest, including iPad and iPhone SE, its own screen scale instead of the virtual phone's 3x.",
                 target: .firmware(.llb),
             ),
 
@@ -122,6 +122,13 @@ public enum FirmwareBootChainPatchSet {
                 title: "TXM native signature classification",
                 summary: "Preserves real classification and native mapping bounds. Admits CMS-less installer signatures and temporarily tolerates absent or mismatched ordinary-library Team IDs. With AMFI trust-cache bypass enabled, also waives missing profile authorization for type 4; present-profile, category and remap checks remain.",
                 target: .firmware(.txm),
+            ),
+            VPhonePatchDeclaration(
+                identifier: "txm-exp-precheck_admission",
+                title: "TXM pre-check admission (legacy force-admit)",
+                summary: "Forces the selector-24 pre-check policy walk to admit every image, CS_ADHOC code included, before native classification runs. This is the pre-#831 behaviour that let injected ad-hoc dylibs (ellekit/roothide) reach RX in every host. Off by default; standard uses txm-cfw-executable_remap instead. Select it when the guest injects CS_ADHOC code; it supersedes txm-cfw-executable_remap, which is then not emitted, so an app can no longer remap its own executable code. iOS 27 only; it also satisfies the 27.0.1 first-boot admission the walk otherwise rejects.",
+                target: .firmware(.txm),
+                applicability: VPhonePatchApplicability(iOSBase: .major(27)),
             ),
             VPhonePatchDeclaration(
                 identifier: "txm-boot-trustcache_bypass",
@@ -161,6 +168,17 @@ public enum FirmwareBootChainPatchSet {
                 title: "TXM selector 42/29 shellcode",
                 summary: "Installs the selector-42/29 stub that admits guest signatures.",
                 target: .firmware(.txm),
+                bootEssential: true,
+            ),
+
+            // MARK: SPTM
+
+            VPhonePatchDeclaration(
+                identifier: SPTMSecondaryCPUPatcher.patchIdentifier,
+                title: "SPTM secondary CPU tunable",
+                summary: "Skips the core throttle tunable cloudOS 18's SPTM applies when a second CPU starts. No vCPU has that register, and the access stops the virtual machine, so without it the guest runs on one vCPU only.",
+                target: .firmware(.sptm),
+                applicability: VPhonePatchApplicability(cloudOS: .major(18)),
                 bootEssential: true,
             ),
 

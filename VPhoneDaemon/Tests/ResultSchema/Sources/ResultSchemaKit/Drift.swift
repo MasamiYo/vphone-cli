@@ -13,6 +13,7 @@ public struct DriftReport: Equatable {
 struct DeclaredKey {
     let name: String
     let type: KeyType
+    let nullable: Bool
     let optional: Bool
     let hidden: Bool
     let open: Bool
@@ -140,11 +141,14 @@ public enum DriftCheck {
         let order: [Character] = ["?", "~", "*"]
         var keys: [String: DeclaredKey] = [:]
         for piece in cell.split(separator: ",", omittingEmptySubsequences: false) {
-            guard let colon = piece.lastIndex(of: ":") else { return nil }
+            guard let colon = piece.firstIndex(of: ":") else { return nil }
             let name = String(piece[..<colon])
-            let rest = piece[piece.index(after: colon)...]
+            var rest = piece[piece.index(after: colon)...]
             let typeText = String(rest.prefix { $0.isLetter })
-            let flags = Array(rest.dropFirst(typeText.count))
+            rest = rest.dropFirst(typeText.count)
+            let nullable = rest.hasPrefix(":null")
+            if nullable { rest = rest.dropFirst(5) }
+            let flags = Array(rest)
             guard !name.isEmpty, let type = KeyType(rawValue: typeText), keys[name] == nil else { return nil }
             var last = -1
             for flag in flags {
@@ -152,7 +156,7 @@ public enum DriftCheck {
                 last = at
             }
             keys[name] = DeclaredKey(
-                name: name, type: type, optional: flags.contains("?"), hidden: flags.contains("~"), open: flags.contains("*"))
+                name: name, type: type, nullable: nullable, optional: flags.contains("?"), hidden: flags.contains("~"), open: flags.contains("*"))
         }
         return keys
     }
@@ -177,6 +181,25 @@ public enum DriftCheck {
             }
         }
         return matches.count == 1 ? matches[0] : nil
+    }
+
+    /// True when the spec arm `case .<caseName>:` in `GuestAPI*.swift` declares `paged:`; dispatch adds
+    /// `total`, `truncated` and `next_cursor`, so no executor produces them.
+    static func isPaged(caseName: String, daemon: URL) -> Bool {
+        let names = ((try? FileManager.default.contentsOfDirectory(atPath: daemon.path)) ?? [])
+            .filter { $0.hasPrefix("GuestAPI") && $0.hasSuffix(".swift") }
+        let marker = "case .\(caseName):"
+        for name in names {
+            guard let text = try? String(contentsOf: daemon.appendingPathComponent(name), encoding: .utf8) else { continue }
+            var from = text.startIndex
+            while let found = text.range(of: marker, range: from ..< text.endIndex) {
+                let rest = text[found.upperBound...]
+                let end = ["\n        case ", "\n        }\n"].compactMap { rest.range(of: $0)?.lowerBound }.min() ?? rest.endIndex
+                if rest[..<end].contains("paged:") { return true }
+                from = found.upperBound
+            }
+        }
+        return false
     }
 
     /// Runs every producer of the selected methods and compares it to the catalog.
@@ -223,13 +246,16 @@ public enum DriftCheck {
 
         for method in methods {
             let entries = map.producers[method] ?? []
-            let declared = cells[method]!.cell.flatMap(parseCell)
+            var declared = cells[method]!.cell.flatMap(parseCell)
             if declared == nil {
                 diagnose("unresolvable declaration: \(method) methods-catalog.tsv line \(cells[method]!.line)")
             }
             guard let target = enumCase(method: method, daemon: daemon) else {
                 diagnose("no enum case: \(method); add case x = \"\(method)\" in GuestAPI*.swift")
                 continue
+            }
+            if isPaged(caseName: target.caseName, daemon: daemon) {
+                for key in ["total", "truncated", "next_cursor"] { declared?.removeValue(forKey: key) }
             }
             var perProducer: [(entry: ProducerEntry, keys: KeyMap)] = []
             var complete = true
@@ -271,6 +297,11 @@ public enum DriftCheck {
                         add(name, 0, "key \"\(name)\" type changed \(old.type.rawValue) -> \(new.type.rawValue)",
                             "declare \"\(name)\" as .\(new.type.rawValue) in \(place)")
                     }
+                    if new.nullable != old.nullable {
+                        let was = old.nullable ? "nullable" : "non-null", now = new.nullable ? "nullable" : "non-null"
+                        add(name, 2, "key \"\(name)\" nullability changed \(was) -> \(now)",
+                            new.nullable ? "add .nullable() to \"\(name)\" in \(place)" : "remove .nullable() from \"\(name)\" in \(place)")
+                    }
                     let oldPresence = old.optional ? Presence.optional : .required
                     if !old.hidden, new.presence != oldPresence {
                         let was = old.optional ? "optional" : "required", now = new.presence == .optional ? "optional" : "required"
@@ -296,7 +327,8 @@ public enum DriftCheck {
             if entry.kind == .sink {
                 let directory = workspace.swiftSources(
                     under: url.deletingLastPathComponent(), recursive: false)
-                return try SwiftExtractor.extractSink(source: text, function: entry.function, directory: directory, method: method, file: file)
+                return try SwiftExtractor.extractSink(source: text, function: entry.function, directory: directory, method: method, file: file,
+                    lookup: workspace.swiftLookup(producerFile: url))
             }
             let probe = ArmProbe(function: entry.function, arm: arm)
             probe.walk(Parser.parse(source: text))

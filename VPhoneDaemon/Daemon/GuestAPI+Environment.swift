@@ -5,25 +5,6 @@ import VphonedNative
 
 // MARK: - vphone Environment
 
-enum EnvironmentMethod: String, GuestMethod {
-    case environmentStatus = "environment.status"
-    case environmentInstall = "environment.install"
-
-    var spec: MethodSpec {
-        switch self {
-        case .environmentStatus: MethodSpec(summary: "List the vphone environment libraries, the staging directory and whether the root volume is read-only.", result: [
-                .required("libraries", .any),
-                .required("root_read_only", .boolean),
-                .required("staging", .string)])
-        case .environmentInstall: MethodSpec(.required("libraries", .array, "Staged libraries to install, each an object with name and sha256 (hex SHA-256 of the staged file)"), summary: "Install uploaded vphone environment libraries into the guest after verifying their SHA-256.", result: [
-                                                 .required("installed", .array),
-                                                 .required("reboot_required", .boolean),
-                                                 .required("restarted_pids", .array),
-                                                 .required("root_read_only", .boolean)])
-        }
-    }
-}
-
 /// The environment update keeps the libraries cfw install placed in /usr/lib
 /// in step with the host bundle. The host uploads each changed library to
 /// the staging directory, then asks for the set to be installed.
@@ -79,13 +60,13 @@ extension GuestAPI {
 
     private static func installEnvironment(_ params: [String: Any]) throws -> [String: Any] {
         guard let requested = params["libraries"] as? [[String: Any]], !requested.isEmpty else {
-            throw GuestAPIError.invalidRequest("libraries must list the uploaded libraries")
+            throw GuestAPIError.invalidRequest("libraries must list the uploaded libraries", hint: "Pass libraries as an array of {name, sha256} objects")
         }
         var names: [String] = []
         for entry in requested {
             let name = try string(entry, "name")
             guard environmentLibraries.contains(name) else {
-                throw GuestAPIError.invalidRequest("\(name) is not part of the vphone environment")
+                throw GuestAPIError.invalidRequest("\(name) is not part of the vphone environment", hint: "Valid libraries: \(environmentLibraries.joined(separator: ", "))")
             }
             if environmentSelectedLibraries.contains(name), !FileManager.default.fileExists(atPath: "/usr/lib/" + name) {
                 throw GuestAPIError.invalidRequest("\(name) is off in this VM's patches; enable it with cfw install or cfw update-environment first")

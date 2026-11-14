@@ -188,6 +188,7 @@ class VPhoneVirtualMachineAppDelegate: NSObject, NSApplicationDelegate {
             )
             wc.captureView?.escapeIsBackGesture = !options.isPadGuest && !options.isTVGuest
             wc.captureView?.isTVGuest = options.isTVGuest
+            wc.captureView?.isPadGuest = options.isPadGuest
             wc.homeButtonHoldsInGuest = options.isTVGuest
             windowController = wc
             if options.isHomePodGuest {
@@ -266,6 +267,7 @@ class VPhoneVirtualMachineAppDelegate: NSObject, NSApplicationDelegate {
                 try VPhoneHostFilePermissions.makeAccessible(at: config)
             }
             mc.captureView = wc.captureView
+            mc.onMouseCaptureChange = { [weak wc] _ in wc?.refreshSubtitle() }
             mc.showsTVControls = options.isTVGuest
             mc.showsWatchControls = options.isWatchGuest
             mc.touchIDMonitor = wc.touchIDMonitor
@@ -330,6 +332,7 @@ class VPhoneVirtualMachineAppDelegate: NSObject, NSApplicationDelegate {
             control.onConnect = { [weak self, weak mc, weak provider = locationProvider, weak timeZoneSync, weak clockSync, weak hostAudioLatencySync, weak developerTunnel] caps in
                 mc?.updateConnectAvailability(available: true)
                 mc?.updateInstallAvailability(available: caps.contains("ipa_install"))
+                mc?.updateCryptexAvailability(available: caps.contains("cryptex"))
                 mc?.updateBootstrapAvailability(available: caps.contains("bootstrap_install"))
                 mc?.updateBootstrapUninstallAvailability(available: caps.contains("bootstrap_uninstall"))
                 mc?.updateAppsAvailability(available: caps.contains("apps"))
@@ -368,10 +371,14 @@ class VPhoneVirtualMachineAppDelegate: NSObject, NSApplicationDelegate {
                 }
             }
             control.onDisconnect = { [weak mc, weak provider = locationProvider, weak timeZoneSync, weak clockSync, weak hostAudioLatencySync] in
+                // A captured mouse drives a pointer that is gone; the Mac's
+                // cursor comes back instead of staying hidden and held.
+                mc?.captureView?.setMouseCaptured(false)
                 mc?.updateConnectAvailability(available: false)
                 mc?.updateSoftwareKeyboardAvailability(available: false)
                 mc?.updateVisionOSImmersionAvailability(connected: false, capabilities: [])
                 mc?.updateInstallAvailability(available: false)
+                mc?.updateCryptexAvailability(available: false)
                 mc?.updateBootstrapAvailability(available: false)
                 mc?.updateBootstrapUninstallAvailability(available: false)
                 mc?.updateAppsAvailability(available: false)

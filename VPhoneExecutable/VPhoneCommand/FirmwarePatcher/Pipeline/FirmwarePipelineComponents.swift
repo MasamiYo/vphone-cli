@@ -228,8 +228,8 @@ extension FirmwarePipeline {
             patcherFactories: patchesBootChain(.llb) ? [{ data, verbose in
                 let p = IBootPatcher(data: data, mode: .llb, verbose: verbose)
                 p.extraBootArgs = extraBootArgs
-                // The boot video word always says 3x, which is already right
-                // for an iPhone board.
+                // The boot video word always says 3x. SE and iPad boards
+                // need their own 2x display scale.
                 p.displayScale = hasGuestTree && guestDevice.screen.scale != 3 ? UInt16(guestDevice.screen.scale) : nil
                 p.gate = gate
                 return p
@@ -258,6 +258,26 @@ extension FirmwarePipeline {
                 }
             }(),
         ))
+
+        // 5b. SPTM — patched on cloudOS 18 only, whose secondary CPU reset path
+        //     touches a register no vCPU has (SPTMSecondaryCPUPatcher). Later
+        //     releases restore it as Apple ships it and build no component.
+        if cloudOSProductVersion?.major == 18 {
+            let sptmPatch = SPTMSecondaryCPUPatcher.patchIdentifier
+            let sptmPath = (try? Self.manifestComponentPath("Ap,RestoreSecurePageTableMonitor", in: restoreDir))
+                ?? "Firmware/sptm.vresearch1.release.im4p"
+            components.append(ComponentDescriptor(
+                name: VPhoneFirmwareComponent.sptm.rawValue,
+                inRestoreDir: true,
+                searchPatterns: [sptmPath],
+                patcherFactories: includeBootChain && isEnabled(sptmPatch, fallback: true)
+                    && !notApplicablePatches.contains(sptmPatch) ? [{ data, verbose in
+                        let p = SPTMSecondaryCPUPatcher(data: data, verbose: verbose)
+                        p.gate = gate
+                        return p
+                    }] : [],
+            ))
+        }
 
         // 6. Restore ramdisk and trust cache
         let sealPatch = RestoreRamDiskSealPatcher.patchIdentifier

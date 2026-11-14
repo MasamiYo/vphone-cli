@@ -55,6 +55,13 @@ private final class FakeGuest: VPhoneTemplateSetupMachine {
     /// the `processes.list` that follows down with it, unanswered.
     var dyingVphonedTakesAList = false
     private var dyingVphoned = false
+    /// `system.reboot` powers the virtual machine off, so vphone-vm exits
+    /// with status 0 and the guest comes back only through another start.
+    var rebootPowersOff = false
+    /// Starting the VM again after it powered off fails.
+    var relaunchFails = false
+    private var poweredOff = false
+    var starts = 0
 
     // Guest state.
     var snapshots = ["orig-fs.disabled.rn-4EC2"]
@@ -117,15 +124,30 @@ private final class FakeGuest: VPhoneTemplateSetupMachine {
     }
 
     func start() throws {
+        if poweredOff, relaunchFails {
+            throw VPhoneGuestCallError(kind: .transport, message: "vphone-vm did not start")
+        }
+        poweredOff = false
+        starts += 1
         started = true
     }
 
     func failure() -> String? {
-        exitsAfterStart && started ? "vphone-vm exited with status 1" : nil
+        if poweredOff {
+            return "vphone-vm exited with status 0"
+        }
+        return exitsAfterStart && started ? "vphone-vm exited with status 1" : nil
+    }
+
+    func exitedCleanly() -> Bool {
+        poweredOff
     }
 
     func ping() -> Bool {
         clock.sleep(0.1)
+        if poweredOff {
+            return false
+        }
         if dyingVphoned {
             return true
         }
@@ -181,24 +203,25 @@ private final class FakeGuest: VPhoneTemplateSetupMachine {
                 : ["restarted": true, "method": "frontboard_relaunch", "previous_pid": 36, "pid": 551]
             return ["setup_done": true, "setup_version": 11, "respring": respring]
         case "setup.settle":
-            let wait = params["timeout_s"] as? Int ?? 90
-            #expect(wait <= 30)
+            let timeoutMs = params["timeout_ms"] as? Int ?? 90000
+            #expect((1000 ... 30000).contains(timeoutMs))
+            let wait = timeoutMs / 1000
             if stalledBoot {
                 clock.sleep(TimeInterval(wait))
                 if stallProgresses, let staged = stallSignals["staged_system_apps"] as? Int {
                     stallSignals["staged_system_apps"] = max(staged - 1, 1)
                 }
                 return [
-                    "settled": false, "elapsed_s": wait, "signals": stallSignals,
+                    "settled": false, "elapsed_ms": wait * 1000, "signals": stallSignals,
                     "reasons": ["staged_system_apps has 46 entries", "data migration has not finished"],
                 ]
             }
             if unsettledAnswers > 0 {
                 unsettledAnswers -= 1
                 clock.sleep(TimeInterval(wait))
-                return ["settled": false, "reasons": unsettledReasons, "elapsed_s": wait]
+                return ["settled": false, "reasons": unsettledReasons, "elapsed_ms": wait * 1000]
             }
-            return ["settled": true, "elapsed_s": 10.2, "reasons": [String]()]
+            return ["settled": true, "elapsed_ms": 10200, "reasons": [String]()]
         case "apps.remove_system":
             let ids = params["bundle_ids"] as? [String] ?? []
             var results: [[String: Any]] = []
@@ -297,6 +320,7 @@ private final class FakeGuest: VPhoneTemplateSetupMachine {
             }
             downCalls = 3
             dyingVphoned = dyingVphonedTakesAList
+            poweredOff = rebootPowersOff
             if !servicesKeepRunning {
                 running = []
             }
@@ -916,6 +940,24 @@ struct TemplateSetupBootTests {
         #expect(guest.killed)
     }
 
+    @Test func `a reboot that powers the virtual machine off starts it again once`() throws {
+        let guest = FakeGuest(clock: FakeClock())
+        guest.rebootPowersOff = true
+        let outcome = try run(guest).get()
+        #expect(outcome.isComplete)
+        #expect(guest.starts == 2)
+        #expect(!guest.killed)
+    }
+
+    @Test func `a virtual machine that cannot start again fails the reboot step`() throws {
+        let guest = FakeGuest(clock: FakeClock())
+        guest.rebootPowersOff = true
+        guest.relaunchFails = true
+        let failure = try #require(run(guest).failed)
+        #expect(failure.step == .reboot)
+        #expect(guest.starts == 1)
+    }
+
     @Test func `a list the reboot leaves unanswered holds the step only for the poll timeout`() throws {
         let quick = try run(FakeGuest(clock: FakeClock())).get()
         let guest = FakeGuest(clock: FakeClock())
@@ -955,6 +997,9 @@ struct TemplateSetupBootTests {
         #expect(VPhoneGuestCallError(kind: .refused, message: "x", detail: ["retryable": true]).isRetryable)
         #expect(VPhoneGuestCallError(kind: .refused, message: "x", detail: ["reason": "busy"]).isRetryable)
         #expect(!VPhoneGuestCallError(kind: .refused, message: "x", detail: ["code": "invalid_operation"]).isRetryable)
+        for code in ["invalid_param", "not_found", "unavailable", "force_required", "permission"] {
+            #expect(!VPhoneGuestCallError(kind: .refused, message: "x", detail: ["code": code]).isRetryable)
+        }
         #expect(!VPhoneGuestCallError(kind: .refused, message: "x").isRetryable)
         #expect(VPhoneGuestCallError(kind: .refused, message: "x", detail: ["code": "c"]).code == "c")
     }
