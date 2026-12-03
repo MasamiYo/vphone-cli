@@ -21,6 +21,7 @@ New to vphone? Read [Overview](get-started/overview.md), then follow [Quick Star
 | [Device Name and Clock](machines/device-name-and-clock.md) | What the guest takes from the VM name and the Mac's clock |
 | [Package Environment](machines/package-environment.md) | Installing and removing a package manager in the guest |
 | [Cryptexes](machines/cryptexes.md) | Installing your own programs in a trusted darwinOS guest as a cryptex |
+| [Memory Dumps](machines/memory-dumps.md) | Saving a running guest's memory and registers, its physical RAM, or one process's memory, for LLDB and offline analysis |
 
 ## Firmware and Devices
 
@@ -51,6 +52,7 @@ New to vphone? Read [Overview](get-started/overview.md), then follow [Quick Star
 | [Tunnel Mode](networking/tunnel.md) | A Mac behind a VPN or proxy app |
 | [MAC and IP Addresses](networking/addresses.md) | The saved MAC, old leases, fixed addresses |
 | [Port Forwarding](networking/port-forwarding.md) | Carrying a port on the Mac into the guest |
+| [Custom CA Certificates](networking/custom-ca.md) | Trusting a root CA in the guest with `vm ca` |
 | [Names on the Network](networking/names.md) | The guest's `.local` name and the Mac's name in the guest |
 | [Machines Reaching Each Other](networking/peers.md) | `nat` machines on one shared network |
 

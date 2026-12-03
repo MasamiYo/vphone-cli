@@ -228,6 +228,9 @@ struct VPhoneCustomFirmwareInstaller {
         if effectiveEnabled.contains(FirmwareGuestSystemPatchSet.visionOSFramePacing), device.family != .vision {
             throw ValidationError("The V201 frame pacing correction requires a visionOS guest.")
         }
+        if effectiveEnabled.contains(FirmwareGuestSystemPatchSet.visionOSMigrationProgress), device.family != .vision {
+            throw ValidationError("Windowless migration progress requires a visionOS guest.")
+        }
         if !effectiveEnabled.isDisjoint(with: [FirmwareGuestSystemPatchSet.visionOSVirtualProduct, FirmwareGuestSystemPatchSet.visionOSLegacyUXM, FirmwareGuestSystemPatchSet.visionOSUXMIPC] + Array(FirmwareGuestSystemPatchSet.visionOSDisplayIPCPatches)),
            device.family != .vision {
             throw ValidationError("The virtual display product, legacy UXM and native IPC experiments require a visionOS research guest.")
@@ -1412,10 +1415,12 @@ struct VPhoneCustomFirmwareInstaller {
                     && identifier != FirmwareGuestSystemPatchSet.ios18GPUTransport
                     && identifier != FirmwareGuestSystemPatchSet.ios18SafariSoftwareRendering
                     && identifier != FirmwareGuestSystemPatchSet.ios17Wallpaper
+                    && identifier != FirmwareGuestSystemPatchSet.ios17AstronomyBackground
                     && identifier != FirmwareGuestSystemPatchSet.paravirtGPUCompilerCache
                     && identifier != FirmwareGuestSystemPatchSet.visionOSSkipBuddy
                     && identifier != FirmwareGuestSystemPatchSet.visionOSEnvironments
                     && identifier != FirmwareGuestSystemPatchSet.visionOSFramePacing
+                    && identifier != FirmwareGuestSystemPatchSet.visionOSMigrationProgress
                     && !FirmwareGuestSystemPatchSet.visionOSDisplayIPCPatches.contains(identifier)
             }
             guard plan.isEnabled(identifier) else {
@@ -1706,6 +1711,21 @@ struct VPhoneCustomFirmwareInstaller {
                         try system.removeItem(marker)
                     }
                     print("  [+] visionOS ForceNoBuddy policy \(enabled ? "enabled" : "removed; original key will be restored") by UID 501 on boot")
+                }
+            }
+        }
+        if guestDevice.family == .vision {
+            let progress = FirmwareGuestSystemPatchSet.visionOSMigrationProgress
+            let path = String(FirmwareGuestSystemPatchSet.visionOSMigrationProgressPath.dropFirst())
+            isolate([progress]) {
+                if on(progress) {
+                    try patchCopy(of: path, in: system, work: work,
+                                  verb: "patch-visionos-migration-progress", backupSafe: backupSafe(progress))
+                    live.insert(progress)
+                } else if try revertCopy(of: path, in: system) {
+                    print("  [+] \(progress): restored datamigrator from backup")
+                } else if priorGuest.contains(progress) {
+                    throw ValidationError("The visionOS migration progress patch has no datamigrator backup; cannot safely restore it.")
                 }
             }
         }
@@ -2070,6 +2090,7 @@ struct VPhoneCustomFirmwareInstaller {
             (FirmwareGuestSystemPatchSet.metalVertexIDFormat, "patch-metal-vertex-id-format", [dsc]),
             (FirmwareGuestSystemPatchSet.glesPrimitiveRestart, "patch-gles-primitive-restart", [dsc]),
             (FirmwareGuestSystemPatchSet.glesPointDraw, "patch-gles-point-draw", [dsc]),
+            (FirmwareGuestSystemPatchSet.glesBlitOrientation, "patch-gles-blit-orientation", [dsc]),
             (FirmwareGuestSystemPatchSet.glesDepthClip, "patch-gles-depth-clip", [dsc]),
             (FirmwareGuestSystemPatchSet.homeViewEnvironmentService, "patch-homeview-environment", [dsc]),
             (FirmwareGuestSystemPatchSet.settingsSoftwareUpdate, "patch-settings-software-update", [dsc]),
@@ -2134,6 +2155,12 @@ struct VPhoneCustomFirmwareInstaller {
         if on(FirmwareGuestSystemPatchSet.glesPointDraw) {
             try probeGLES(FirmwareGuestSystemPatchSet.glesPointDraw) {
                 _ = try DyldSharedCacheGLESPointDrawPatcher.patch(
+                    chunksDirectory: URL(fileURLWithPath: dsc), dryRun: true, log: nil)
+            }
+        }
+        if on(FirmwareGuestSystemPatchSet.glesBlitOrientation) {
+            try probeGLES(FirmwareGuestSystemPatchSet.glesBlitOrientation) {
+                try DyldSharedCacheGLESBlitPatcher.patch(
                     chunksDirectory: URL(fileURLWithPath: dsc), dryRun: true, log: nil)
             }
         }
@@ -2274,10 +2301,7 @@ struct VPhoneCustomFirmwareInstaller {
         //    or SPOOF_BUILD). Backed up only when it was not already applied.
         let buildVersion = plan?.parameters[FirmwareGuestSystemPatchSet.buildVersionParameter] ?? spoofBuild
         let buildID = "system-systemversion-cfw-build_version"
-        let buildPaths = [
-            "System/Library/CoreServices/SystemVersion.plist",
-            "System/Cryptexes/OS/System/Library/CoreServices/SystemVersion.plist",
-        ]
+        let buildPaths = CustomFirmwareBuildVersion.systemVersionPaths
         isolate([buildID]) {
             if let build = buildVersion, !build.isEmpty, on(buildID) {
                 var applied = false
@@ -2371,7 +2395,8 @@ struct VPhoneCustomFirmwareInstaller {
                     gpuBundleReinstalled = true
                 } else {
                     print("  [·] system-extensions-boot-gpu_bundle: no restore tree; GPU bundle left as installed")
-                    if !guestDevice.usesTVOS, try refreshGPUCompilerPlugin(system: system) {
+                    let platform = guestDevice.family == .vision ? MachOBuildPlatform.visionOS : nil
+                    if !guestDevice.usesTVOS, try refreshGPUCompilerPlugin(system: system, work: work, platform: platform) {
                         print("  [+] system-extensions-boot-gpu_bundle: compiler plugin updated from this bundle")
                     }
                 }
@@ -3009,6 +3034,19 @@ struct VPhoneCustomFirmwareInstaller {
             }
         }
 
+        let astronomyBackground = FirmwareGuestSystemPatchSet.ios17AstronomyBackground
+        let astronomyMarker = String(FirmwareGuestSystemPatchSet.ios17AstronomyBackgroundMarker.dropFirst())
+        isolate([astronomyBackground]) {
+            let selected = on(astronomyBackground)
+            if selected, guestDevice.productType == "iPhone14,6", live.contains(gpuTransportPatch) {
+                try system.writeFile(astronomyMarker, contents: Data("1\n".utf8), mode: 0o644, owner: Self.guestOwner)
+                live.insert(astronomyBackground)
+            } else {
+                try system.removeItem(astronomyMarker)
+                if selected { notApplicable.insert(astronomyBackground) }
+            }
+        }
+
         let safariRenderingPatch = FirmwareGuestSystemPatchSet.ios18SafariSoftwareRendering
         let safariRenderingMarker = String(FirmwareGuestSystemPatchSet.ios18SafariSoftwareRenderingMarker.dropFirst())
         isolate([safariRenderingPatch]) {
@@ -3066,6 +3104,7 @@ struct VPhoneCustomFirmwareInstaller {
                 || id == FirmwareGuestSystemPatchSet.metalCacheReuseKey
                 || id == FirmwareGuestSystemPatchSet.metalVertexIDFormat
                 || id == FirmwareGuestSystemPatchSet.glesPointDraw
+                || id == FirmwareGuestSystemPatchSet.glesBlitOrientation
                 || id == FirmwareGuestSystemPatchSet.glesDepthClip
                 || id == FirmwareGuestSystemPatchSet.glesPrimitiveRestart
                 || id == FirmwareGuestSystemPatchSet.textRecognitionANE {
@@ -3513,15 +3552,27 @@ struct VPhoneCustomFirmwareInstaller {
 
     /// Replace an installed guest's compiler plugin with this bundle's when
     /// they differ, and seal the GPU bundle again. True when it was replaced.
-    private func refreshGPUCompilerPlugin(system: VPhoneConfinedDirectory) throws -> Bool {
+    private func refreshGPUCompilerPlugin(
+        system: VPhoneConfinedDirectory, work: WorkDirectory, platform: UInt32?,
+    ) throws -> Bool {
         let gpu = "System/Library/Extensions/\(VPhonePCCGPUDriver.name)"
-        let plugin = "\(gpu)/libAppleParavirtCompilerPluginIOGPUFamily.dylib"
+        let name = "libAppleParavirtCompilerPluginIOGPUFamily.dylib"
+        let plugin = "\(gpu)/\(name)"
         let source = resources.gpuCompilerPlugin
         guard try system.isRegularFile(plugin),
-              FileManager.default.fileExists(atPath: source.path),
-              try system.readData(plugin) != Data(contentsOf: source)
+              FileManager.default.fileExists(atPath: source.path)
         else { return false }
-        try system.replaceFile(plugin, fromFileAt: source, mode: 0o755, owner: Self.guestOwner)
+
+        let candidate: URL
+        if let platform {
+            candidate = work.file(name)
+            try work.directory.writeFile(name, contents: Data(contentsOf: source), mode: 0o600)
+            try retargetGuestBinary(at: candidate, to: platform)
+        } else {
+            candidate = source
+        }
+        guard try system.readData(plugin) != Data(contentsOf: candidate) else { return false }
+        try system.replaceFile(plugin, fromFileAt: candidate, mode: 0o755, owner: Self.guestOwner)
         try sealGuestBundle(system: system, bundle: gpu)
         return true
     }
@@ -3700,17 +3751,21 @@ struct VPhoneCustomFirmwareInstaller {
             let staged = work.file(name)
             try work.directory.removeItem(name)
             try system.copyFile(from: path, to: name, in: work.directory)
-            var data = try Data(contentsOf: staged)
-            try MachOBuildPlatform.set(platform, in: &data)
-            try data.write(to: staged)
-            try VPhoneSigner.sign(
-                fileAt: staged,
-                options: .init(identifier: nil, entitlements: nil, mergesExisting: true, style: .appleAdHoc),
-            )
+            try retargetGuestBinary(at: staged, to: platform)
             try system.replaceFile(path, fromFileAt: staged, mode: 0o755, owner: Self.guestOwner)
         }
         try sealGuestBundle(system: system, bundle: gpu)
         print("  [+] GPU driver retargeted to \(platform == MachOBuildPlatform.visionOS ? "visionOS" : "tvOS")")
+    }
+
+    private func retargetGuestBinary(at staged: URL, to platform: UInt32) throws {
+        var data = try Data(contentsOf: staged)
+        try MachOBuildPlatform.set(platform, in: &data)
+        try data.write(to: staged)
+        try VPhoneSigner.sign(
+            fileAt: staged,
+            options: .init(identifier: nil, entitlements: nil, mergesExisting: true, style: .appleAdHoc),
+        )
     }
 
     /// IOHIDUserDevice reserves IOClass. The shim supplies MiniDisplay's class

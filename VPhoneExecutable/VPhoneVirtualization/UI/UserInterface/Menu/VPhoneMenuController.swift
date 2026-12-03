@@ -12,6 +12,8 @@ class VPhoneMenuController {
     let guestPanelsWindowController: VPhoneGuestPanelsWindowController
     weak var vm: VPhoneVirtualMachine? {
         didSet {
+            updateMemoryDumpItem()
+            updatePauseItem()
             hardwareKeyboardItem?.state = vm?.usesHardwareKeyboard == true ? .on : .off
             hardwareKeyboardItem?.isEnabled = vm != nil
             if let vm, let item = hardwareKeyboardItem {
@@ -77,6 +79,9 @@ class VPhoneMenuController {
     var connectDevModeStatusItem: NSMenuItem?
     var connectPingItem: NSMenuItem?
     var connectGuestHashItem: NSMenuItem?
+    var memoryDumpItem: NSMenuItem?
+    var pauseItem: NSMenuItem?
+    var isSavingMemoryDump = false
     var installBootstrapItem: NSMenuItem?
     var installBootstrapFromFileItem: NSMenuItem?
     var uninstallBootstrapItem: NSMenuItem?
@@ -127,6 +132,7 @@ class VPhoneMenuController {
     var cameraSourceTestPatternItem: NSMenuItem?
     var cameraSourceVideoFileItem: NSMenuItem?
     var cameraSourceSystemCameraItem: NSMenuItem?
+    var cameraRotationMenuItems: [NSMenuItem] = []
     var cameraStartStopItem: NSMenuItem?
     weak var captureView: VPhoneVirtualMachineView? {
         didSet {
@@ -144,13 +150,20 @@ class VPhoneMenuController {
     var powerSourceRetainedPtr: UnsafeMutableRawPointer?
     var lowPowerObserver: (any NSObjectProtocol)?
 
+    /// The machine's folder, which holds its config.plist.
+    let machine: URL
+
     init(keySender: VPhoneVirtualMachineKeySender, control: VPhoneGuestControl, machine: URL) {
         self.keySender = keySender
         self.control = control
+        self.machine = machine
         socks5Menu = VPhoneSOCKS5Menu(machine: machine)
         guestToolsWindowController = VPhoneGuestToolsWindowController(control: control)
         guestPanelsWindowController = VPhoneGuestPanelsWindowController(control: control)
         setupMenuBar()
+        guestPanelsWindowController.onDumpProcess = { [weak self] pid, name in
+            self?.dumpProcessMemory(pid: pid, name: name)
+        }
     }
 
     // MARK: - Menu Bar Setup

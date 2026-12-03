@@ -13,6 +13,7 @@
 import FirmwarePatcher
 import Foundation
 import Testing
+import VPhoneCoreKit
 import VPhonePatchKit
 
 @Suite("Bundled patch set catalogue")
@@ -285,18 +286,21 @@ struct FirmwarePatchSetCatalogTests {
         let allBootChain = Set(FirmwareBootChainPatchSet.manifest.patches.map(\.identifier))
         #expect(FirmwarePatchSetCatalog.minimalBootChainPatches.isSubset(of: allBootChain))
         #expect(plan.skippedByVersion.contains(sptm))
+        // minimal and the watch add LLB keeping NVRAM to the shared boot chain.
+        let nvram = FirmwarePatchSetCatalog.keptNVRAMPatches
+        #expect(nvram.isSubset(of: allBootChain))
         let cloudOS18 = try VPhonePatchPlan.resolve(
             preset: FirmwarePatchSetCatalog.minimalPreset,
             patchSets: FirmwarePatchSetCatalog.bundled,
             iOSBase: VPhoneVersion("18.5"),
             cloudOS: VPhoneVersion("18.5"),
         )
-        #expect(cloudOS18.enabled.intersection(allBootChain) == FirmwarePatchSetCatalog.minimalBootChainPatches)
+        #expect(cloudOS18.enabled.intersection(allBootChain) == FirmwarePatchSetCatalog.minimalBootChainPatches.union(nvram))
         #expect(plan.enabled == restoreImage.subtracting([FirmwareRestoreImagePatchSet.launchdCacheLoader])
-            .union(FirmwarePatchSetCatalog.minimalDeviceTreePatches).union(bootChain).union(researchBoard))
+            .union(FirmwarePatchSetCatalog.minimalDeviceTreePatches).union(bootChain).union(nvram).union(researchBoard))
         // A stock LLB does not reach the kernel on an OpenAVB machine: iBEC and
         // LLB stay patched, AVPBooter and iBSS stay stock.
-        #expect(plan.enabled.intersection(allBootChain) == bootChain)
+        #expect(plan.enabled.intersection(allBootChain) == bootChain.union(nvram))
         #expect(plan.droppedBootEssentials.allSatisfy { !$0.hasPrefix("ibec-") && !$0.hasPrefix("llb-") })
 
         let watch = try VPhonePatchPlan.resolve(
@@ -306,9 +310,55 @@ struct FirmwarePatchSetCatalogTests {
             cloudOS: VPhoneVersion("26.4"),
         )
         #expect(!watch.isEnabled(FirmwareRestoreImagePatchSet.launchdCacheLoader))
-        #expect(watch.enabled == restoreImage.subtracting([FirmwareRestoreImagePatchSet.launchdCacheLoader])
-            .union(FirmwarePatchSetCatalog.watchOSDeviceTreePatches).union(bootChain).union(researchBoard))
-        #expect(watch.enabled.intersection(allBootChain) == bootChain)
+        // The cryptex filesystem patcher never applies it to a watch.
+        #expect(!watch.isEnabled(FirmwareRestoreImagePatchSet.internalReleaseType))
+        #expect(watch.enabled == restoreImage.subtracting([FirmwareRestoreImagePatchSet.launchdCacheLoader,
+                                                           FirmwareRestoreImagePatchSet.internalReleaseType])
+            .union(FirmwarePatchSetCatalog.watchOSDeviceTreePatches).union(bootChain).union(nvram).union(researchBoard))
+        #expect(watch.enabled.intersection(allBootChain) == bootChain.union(nvram))
+    }
+
+    @Test(arguments: [
+        // iPhone17,3 27.2 on the cloudOS 26.4 beta, 2026-11-24: its cache spans
+        // 0x18FC94000, over the stock kernel's 6 GiB shared region.
+        ("27.2", "26.4", VPhoneGuestDevice.Family.iPhone, "cloudOS 27.2 (24B115)" as String?),
+        // iPad16,1 27.0.1: the cache maps, then launchd aborts. No cloudOS 27.0.
+        ("27.0.1", "26.4", .iPad, "standard preset"),
+        ("27.2", "27.2", .iPhone, nil),
+        ("26.5", "26.4", .iPhone, nil),
+        ("27.2", "26.4", .watch, nil),
+    ])
+    func `minimal refuses an iOS 27 userland on a stock cloudOS 26 kernel`(
+        iOSBase: String, cloudOS: String, family: VPhoneGuestDevice.Family, names: String?,
+    ) throws {
+        let minimal = try VPhonePatchPlan.resolve(
+            preset: FirmwarePatchSetCatalog.minimalPreset,
+            patchSets: FirmwarePatchSetCatalog.bundled,
+            iOSBase: VPhoneVersion(iOSBase),
+            cloudOS: VPhoneVersion(cloudOS),
+        )
+        let refusal = FirmwareRestoreImagePatchSet.cloudOSRefusal(
+            plan: minimal, family: family, iOSBase: VPhoneVersion(iOSBase), cloudOS: VPhoneVersion(cloudOS),
+        )
+        if let names {
+            let refusal = try #require(refusal)
+            #expect(refusal.contains(names))
+        } else {
+            #expect(refusal == nil)
+        }
+    }
+
+    @Test
+    func `standard patches the kernel, so it is never refused the cloudOS 26 pairing`() throws {
+        let standard = try VPhonePatchPlan.resolve(
+            preset: FirmwarePatchSetCatalog.standardPreset,
+            patchSets: FirmwarePatchSetCatalog.bundled,
+            iOSBase: VPhoneVersion("27.2"),
+            cloudOS: VPhoneVersion("26.4"),
+        )
+        #expect(FirmwareRestoreImagePatchSet.cloudOSRefusal(
+            plan: standard, family: .iPhone, iOSBase: VPhoneVersion("27.2"), cloudOS: VPhoneVersion("26.4"),
+        ) == nil)
     }
 
     @Test
@@ -458,6 +508,7 @@ struct FirmwarePatchSetCatalogTests {
                     && $0.identifier != FirmwareGuestSystemPatchSet.visionOSSkipBuddy
                     && $0.identifier != FirmwareGuestSystemPatchSet.visionOSEnvironments
                     && $0.identifier != FirmwareGuestSystemPatchSet.visionOSFramePacing
+                    && $0.identifier != FirmwareGuestSystemPatchSet.visionOSMigrationProgress
                     && $0.identifier != FirmwareGuestSystemPatchSet.visionOSUXMIPC
                     && !FirmwareGuestSystemPatchSet.visionOSDisplayIPCPatches.contains($0.identifier)
                     && $0.identifier != FirmwareGuestSystemPatchSet.homePodTopCap
@@ -474,6 +525,7 @@ struct FirmwarePatchSetCatalogTests {
                     && $0.identifier != FirmwareGuestSystemPatchSet.homePodCryptexStaging
                     && $0.identifier != FirmwareGuestSystemPatchSet.homePodCryptexClass
                     && $0.identifier != FirmwareGuestSystemPatchSet.homePodAdHocInstall
+                    && $0.identifier != "llb-exp-nvram_scrub_bypass"
                     && $0.applicability.matches(iOSBase: version, cloudOS: cloud)
             }.map(\.identifier))
             #expect(experimental.enabled.subtracting(standard.enabled) == applicableManual)
@@ -652,7 +704,8 @@ struct FirmwarePatchSetCatalogTests {
     }
 
     @Test(arguments: [FirmwareGuestSystemPatchSet.glesUpperLeft, FirmwareGuestSystemPatchSet.metalVertexIDFormat,
-                     FirmwareGuestSystemPatchSet.glesPrimitiveRestart, FirmwareGuestSystemPatchSet.glesPointDraw])
+                     FirmwareGuestSystemPatchSet.glesPrimitiveRestart, FirmwareGuestSystemPatchSet.glesPointDraw,
+                     FirmwareGuestSystemPatchSet.glesBlitOrientation])
     func `Native GLES corrections follow the driver transport across userland versions`(patch: String) throws {
         for base in ["26.4", "26.5", "26.6", "26.6.2", "26.7", "27.0.1", "27.1", "unknown"] {
             for cloud in ["26.1", "26.4", "26.5", "unknown"] {
@@ -721,6 +774,29 @@ struct FirmwarePatchSetCatalogTests {
             )
             #expect(!plan.isEnabled(patch), "\(preset.identifier)")
         }
+    }
+
+    @Test
+    func `Astronomy background fallback is gated to iOS 17.7 and cloudOS 26.1`() throws {
+        let patch = FirmwareGuestSystemPatchSet.ios17AstronomyBackground
+        let catalog = FirmwarePatchSetCatalog.bundled
+        for (base, cloud, expected) in [
+            ("17.7", "26.1", true),
+            ("17.7", "26.4", false),
+            ("18.6.2", "26.1", false),
+        ] {
+            let plan = try VPhonePatchPlan.resolve(
+                preset: FirmwarePatchSetCatalog.standardPreset, patchSets: catalog,
+                iOSBase: VPhoneVersion(base), cloudOS: VPhoneVersion(cloud),
+            )
+            #expect(plan.isEnabled(patch) == expected, "\(base)/\(cloud)")
+        }
+        let blocked = try VPhonePatchPlan.resolve(
+            preset: FirmwarePatchSetCatalog.standardPreset, patchSets: catalog,
+            iOSBase: VPhoneVersion("17.7"), cloudOS: VPhoneVersion("26.1"),
+            blocked: [patch],
+        )
+        #expect(!blocked.isEnabled(patch))
     }
 
     @Test
