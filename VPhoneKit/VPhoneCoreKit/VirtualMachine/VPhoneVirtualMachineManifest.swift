@@ -130,6 +130,24 @@ public struct VPhoneVirtualMachineManifest: Codable, Sendable {
         holdsDeveloperTunnel ?? false
     }
 
+    // MARK: - Bluetooth
+
+    /// Whether vphone-vm gives the guest a USB Bluetooth dongle from the Mac
+    /// at boot. Missing in older manifests, which leave it off.
+    public let hardwareBluetooth: Bool?
+
+    public var usesHardwareBluetooth: Bool {
+        hardwareBluetooth ?? false
+    }
+
+    /// Whether vphone-vm records the guest's Bluetooth HCI traffic to
+    /// `bluetooth-hci.btsnoop`. Missing in older manifests, which leave it off.
+    public let bluetoothCapture: Bool?
+
+    public var capturesBluetooth: Bool {
+        bluetoothCapture ?? false
+    }
+
     // MARK: - Display
 
     /// Screen configuration
@@ -239,6 +257,15 @@ public struct VPhoneVirtualMachineManifest: Codable, Sendable {
 
         /// `interceptBlockQUIC` with absent meaning false.
         public var blockQUIC: Bool { interceptBlockQUIC ?? false }
+        /// When true, tunnel-mode guest UDP that is not for the gateway is
+        /// carried through the `intercept` proxy. Absent or null means false.
+        public let interceptUDP: Bool?
+        /// A dotted IPv4 resolver the guest's gateway DNS is carried to through
+        /// the `intercept` proxy. Absent or null means the Mac's resolver.
+        public let interceptDNS: String?
+
+        /// `interceptUDP` with absent meaning false.
+        public var udp: Bool { interceptUDP ?? false }
 
         public enum NetworkMode: String, Codable, Sendable {
             case nat
@@ -267,6 +294,8 @@ public struct VPhoneVirtualMachineManifest: Codable, Sendable {
             reachesPeers: Bool? = nil,
             intercept: String? = nil,
             interceptBlockQUIC: Bool? = nil,
+            interceptUDP: Bool? = nil,
+            interceptDNS: String? = nil,
         ) {
             self.mode = mode
             self.macAddress = macAddress
@@ -278,6 +307,8 @@ public struct VPhoneVirtualMachineManifest: Codable, Sendable {
             self.reachesPeers = reachesPeers
             self.intercept = intercept
             self.interceptBlockQUIC = interceptBlockQUIC
+            self.interceptUDP = interceptUDP
+            self.interceptDNS = interceptDNS
         }
 
         /// The same configuration with one field replaced.
@@ -292,6 +323,8 @@ public struct VPhoneVirtualMachineManifest: Codable, Sendable {
             reachesPeers: Bool?? = nil,
             intercept: String?? = nil,
             interceptBlockQUIC: Bool? = nil,
+            interceptUDP: Bool? = nil,
+            interceptDNS: String?? = nil,
         ) -> NetworkConfig {
             NetworkConfig(
                 mode: mode ?? self.mode,
@@ -304,6 +337,8 @@ public struct VPhoneVirtualMachineManifest: Codable, Sendable {
                 reachesPeers: reachesPeers ?? self.reachesPeers,
                 intercept: intercept ?? self.intercept,
                 interceptBlockQUIC: interceptBlockQUIC ?? self.interceptBlockQUIC,
+                interceptUDP: interceptUDP ?? self.interceptUDP,
+                interceptDNS: interceptDNS ?? self.interceptDNS,
             )
         }
 
@@ -489,6 +524,8 @@ public struct VPhoneVirtualMachineManifest: Codable, Sendable {
         unlocksAtStartup: Bool? = nil,
         syncsHostLocation: Bool? = nil,
         holdsDeveloperTunnel: Bool? = nil,
+        hardwareBluetooth: Bool? = nil,
+        bluetoothCapture: Bool? = nil,
     ) {
         schemaVersion = Self.currentSchemaVersion
         self.platformType = platformType
@@ -507,6 +544,8 @@ public struct VPhoneVirtualMachineManifest: Codable, Sendable {
         self.unlocksAtStartup = unlocksAtStartup
         self.syncsHostLocation = syncsHostLocation
         self.holdsDeveloperTunnel = holdsDeveloperTunnel
+        self.hardwareBluetooth = hardwareBluetooth
+        self.bluetoothCapture = bluetoothCapture
     }
 
     // MARK: - Creation
@@ -677,6 +716,8 @@ public struct VPhoneVirtualMachineManifest: Codable, Sendable {
         unlocksAtStartup: Bool? = nil,
         syncsHostLocation: Bool? = nil,
         holdsDeveloperTunnel: Bool? = nil,
+        hardwareBluetooth: Bool? = nil,
+        bluetoothCapture: Bool? = nil,
     ) -> VPhoneVirtualMachineManifest {
         VPhoneVirtualMachineManifest(
             platformType: platformType,
@@ -695,6 +736,8 @@ public struct VPhoneVirtualMachineManifest: Codable, Sendable {
             unlocksAtStartup: unlocksAtStartup ?? self.unlocksAtStartup,
             syncsHostLocation: syncsHostLocation ?? self.syncsHostLocation,
             holdsDeveloperTunnel: holdsDeveloperTunnel ?? self.holdsDeveloperTunnel,
+            hardwareBluetooth: hardwareBluetooth ?? self.hardwareBluetooth,
+            bluetoothCapture: bluetoothCapture ?? self.bluetoothCapture,
         )
     }
 
@@ -717,6 +760,8 @@ public struct VPhoneVirtualMachineManifest: Codable, Sendable {
             unlocksAtStartup: unlocksAtStartup,
             syncsHostLocation: syncsHostLocation,
             holdsDeveloperTunnel: holdsDeveloperTunnel,
+            hardwareBluetooth: hardwareBluetooth,
+            bluetoothCapture: bluetoothCapture,
         )
     }
 
@@ -741,6 +786,8 @@ public struct VPhoneVirtualMachineManifest: Codable, Sendable {
             unlocksAtStartup: unlocksAtStartup,
             syncsHostLocation: syncsHostLocation,
             holdsDeveloperTunnel: holdsDeveloperTunnel,
+            hardwareBluetooth: hardwareBluetooth,
+            bluetoothCapture: bluetoothCapture,
         )
     }
 }

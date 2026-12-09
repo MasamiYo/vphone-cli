@@ -441,7 +441,16 @@ struct VPhoneLaunchpadControlCommands {
         case .panicked:
             throw VPhoneLaunchpadError("\(machine.name) had a kernel panic.", detail: VPhoneLaunchpadMachineLibrary.consoleLog(machine).path)
         case .exited:
-            throw VPhoneLaunchpadError("\(machine.name) stopped before vphoned answered.")
+            let console = VPhoneLaunchpadMachineLibrary.consoleLog(machine)
+            let logTail = (try? String(contentsOf: console, encoding: .utf8))?
+                .components(separatedBy: .newlines)
+                .suffix(10)
+                .joined(separator: "\n")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            throw VPhoneLaunchpadError(
+                "\(machine.name) stopped before vphoned answered.",
+                detail: (logTail?.isEmpty == false) ? logTail : console.path,
+            )
         case .timedOut:
             throw VPhoneLaunchpadError(
                 "vphoned did not answer within \(timeout)s.",
@@ -634,13 +643,20 @@ struct VPhoneLaunchpadControlCommands {
         } else {
             slimming = try Self.slimming(request, usesTemplate: usesTemplate)
         }
-        // A 2.12.0 bundle stages a kernelcache mix with an ipsw, as New
-        // Machine's ipsw field; a 2.12.1 bundle extracts natively and ignores
-        // it. The creation runs `fw kernelcache` either way, which does nothing
-        // on a cloudOS that still has vphone600 components.
-        let kernelcacheIPSW = request.option("ipsw")
-        if let kernelcacheIPSW, !FileManager.default.isExecutableFile(atPath: kernelcacheIPSW) {
-            throw VPhoneLaunchpadError("--ipsw names \(kernelcacheIPSW), which is not an executable.")
+        // The Package Environment boxes, refused where New Machine greys them
+        // out rather than silently dropped.
+        let bootstrap = VPhoneLaunchpadBootstrapChoice(
+            wantsBootstrap: request.flag("bootstrap"),
+            wantsPackages: request.flag("bootstrap-packages"),
+        )
+        let installs = bootstrap.resolved(presetAllows: !restoredSystem, device: device)
+        if bootstrap.wantsBootstrap, !installs.bootstrap {
+            throw VPhoneLaunchpadError("The \(patches.preset) preset patches no kernel and reseals the system, which Irisin cannot install into.")
+        }
+        if bootstrap.wantsPackages, !installs.packages {
+            throw VPhoneLaunchpadError(installs.bootstrap
+                ? "Irisin's Apple TV package has no irisin-cli; this guest takes --bootstrap without its packages."
+                : "--bootstrap-packages needs --bootstrap.")
         }
         let options = try VPhoneLaunchpadCreationPipeline.Options(
             name: machine.name,
@@ -658,7 +674,9 @@ struct VPhoneLaunchpadControlCommands {
             keepArtifacts: request.flag("keep-artifacts"),
             usesTemplate: usesTemplate,
             slimming: slimming,
-            kernelcacheIPSW: kernelcacheIPSW,
+            installsBootstrap: installs.bootstrap,
+            installsBootstrapPackages: installs.packages,
+            bootstrapLayout: VPhoneLaunchpadBootstrapChoice.layout(device: device),
         )
         return library.create(options)
     }
