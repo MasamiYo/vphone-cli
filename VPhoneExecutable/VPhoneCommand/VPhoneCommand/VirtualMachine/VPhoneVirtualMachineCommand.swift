@@ -161,8 +161,13 @@ struct VPhoneVirtualMachineInfoCommand: ParsableCommand {
             try print(String(decoding: JSONEncoder().encode(report), as: UTF8.self))
         } else {
             print("name:  \(report.name)")
+            print("backend: \(report.backend)")
             print("cpu:   \(report.cpuCount)")
-            print("mem:   \(report.memoryMB) MB")
+            if let minMB = report.minimumMemoryMB {
+                print("mem:   \(report.memoryMB) MB (elastic min \(minMB) MB)")
+            } else {
+                print("mem:   \(report.memoryMB) MB")
+            }
             print("disk:  \(report.diskSizeBytes) bytes")
             print("net:   \(VPhoneNetworking.describe(report.network))")
             print("unlock: \(report.unlocksAtStartup ? "on" : "off")")
@@ -176,6 +181,12 @@ struct VPhoneVirtualMachineInfoCommand: ParsableCommand {
             }
             if let udid = report.udid {
                 print("udid:  \(udid)")
+            }
+            if VPhoneHypervisorBootPlanner.liveUSBMuxdSocketURL(in: bundle.url) != nil {
+                print("usbmuxd: \(VPhoneHypervisorBootPlanner.usbmuxdEnvironmentAssignment(in: bundle.url))")
+            }
+            if let usb = VPhoneHypervisorBootPlanner.liveUSBSocketURL(in: bundle.url) {
+                print("usb:   \(VPhoneHypervisorBootPlanner.usbSocketEnvironmentVariable)=\(usb.path)")
             }
             if let template = report.template {
                 print("template: \(template)")
@@ -206,6 +217,7 @@ struct VPhoneVirtualMachineNewCommand: ParsableCommand {
     @Option(name: .shortAndLong, help: "Disk size (GB)") var diskSize: UInt64 = 64
     @Option(name: .shortAndLong, help: VPhoneBootROMOption.help) var rom: String?
     @Option(name: .shortAndLong, help: VPhoneSEPROMOption.help) var seprom: String?
+    @Option(name: .long, help: "Virtualization backend: hypervisor (default, Full-SIP) | pv3 (Virtualization.framework PV=3)") var backend: VPhoneBackend?
 
     func run() throws {
         let spec = VPhoneBundleOperations.NewBundleConfiguration(
@@ -215,6 +227,7 @@ struct VPhoneVirtualMachineNewCommand: ParsableCommand {
             diskSizeGB: diskSize,
             romSource: VPhoneBootROMOption.source(for: rom),
             sepromSource: VPhoneSEPROMOption.source(for: seprom),
+            backend: backend,
         )
         let bundle = try VPhoneBundleOperations.create(spec, in: lib.library)
         print("created \(bundle.url.path)")
@@ -226,7 +239,7 @@ struct VPhoneVirtualMachineNewCommand: ParsableCommand {
 struct VPhoneVirtualMachineConfigCommand: ParsableCommand {
     static let configuration = CommandConfiguration(
         commandName: "config",
-        abstract: "Edit VM manifest fields (cpu/memory/network/startup/rom/seprom)",
+        abstract: "Edit VM manifest fields (backend/cpu/memory/network/startup/rom/seprom)",
         discussion: """
         Network settings are read when the VM starts, so a change applies from the next launch.
 
@@ -281,6 +294,8 @@ struct VPhoneVirtualMachineConfigCommand: ParsableCommand {
     @Argument(help: "VM name") var name: String?
     @Option(name: .shortAndLong, help: "CPU cores") var cpu: UInt?
     @Option(name: .shortAndLong, help: "Memory (MB)") var memory: UInt64?
+    @Option(name: .long, help: "Elastic VirtIO balloon memory floor in MB (>= 2048, <= memory), or off")
+    var memoryMin: String?
     @Option(name: [.customShort("n"), .long], help: "Network mode: nat | bridged | tunnel | none") var network: String?
     @Option(name: .long, help: "Host interface to bridge (bridged mode; auto-picks first if omitted)")
     var bridgeInterface: String?
@@ -314,6 +329,8 @@ struct VPhoneVirtualMachineConfigCommand: ParsableCommand {
     var rom: String?
     @Option(name: .long, help: VPhoneSEPROMOption.help)
     var seprom: String?
+    @Option(name: .long, help: "Virtualization backend: hypervisor (default, Full-SIP) | pv3 (Virtualization.framework PV=3)")
+    var backend: VPhoneBackend?
     @Option(name: .long, help: "Redirect tunnel-mode guest TCP through a SOCKS5 proxy: socks5://user:pass@host:port")
     var intercept: String?
     @Flag(name: .long, help: "Stop redirecting guest TCP through a proxy")
@@ -341,7 +358,19 @@ struct VPhoneVirtualMachineConfigCommand: ParsableCommand {
 
     func run() throws {
         let name = try VPhoneVirtualMachineSelection.resolveExisting(name, in: lib.library)
-        let priorNetwork = try lib.library.bundle(named: name).manifest.networkConfig
+        let currentBundle = try lib.library.bundle(named: name)
+        let priorManifest = currentBundle.manifest
+        let priorNetwork = priorManifest.networkConfig
+        let parsedMinMemory = try memoryMin.map { try Self.parseMinimumMemoryMB($0) }
+        let effectiveMemoryMB = memory ?? (priorManifest.memorySize / (1024 * 1024))
+        let effectiveMinMemoryMB: UInt64? = if let parsedMinMemory {
+            parsedMinMemory
+        } else {
+            priorManifest.minimumMemorySize.map { $0 / (1024 * 1024) }
+        }
+        if let effectiveMinMemoryMB, effectiveMinMemoryMB > effectiveMemoryMB {
+            throw ValidationError("--memory-min (\(effectiveMinMemoryMB) MB) cannot exceed --memory (\(effectiveMemoryMB) MB).")
+        }
         let edit = try networkEdit(vmName: name)
         let bluetooth = try bluetoothEdit()
         // Resolve interception in the edit layer so a bad value or a tunnel-only
@@ -371,12 +400,14 @@ struct VPhoneVirtualMachineConfigCommand: ParsableCommand {
             in: lib.library,
             cpuCount: cpu,
             memoryMB: memory,
+            minimumMemoryMB: parsedMinMemory,
             networkEdit: edit,
             unlocksAtStartup: unlocks,
             syncsHostLocation: syncsLocation,
             holdsDeveloperTunnel: holdsTunnel,
             hardwareBluetooth: bluetooth.hardware,
             bluetoothCapture: bluetooth.capture,
+            backend: backend,
         )
         var current = updated
         if let rom {
@@ -405,8 +436,13 @@ struct VPhoneVirtualMachineConfigCommand: ParsableCommand {
             FileHandle.standardError.write(Data("bluetooth capture takes effect on next VM start\n".utf8))
         }
         VPhonePatchPresetStore.warnOnBluetoothMismatch(updated)
+        let memDesc = if let minBytes = m.minimumMemorySize {
+            "\(m.memorySize / (1024 * 1024)) MB (elastic min \(minBytes / (1024 * 1024)) MB)"
+        } else {
+            "\(m.memorySize / (1024 * 1024)) MB"
+        }
         print(
-            "updated \(updated.name): \(m.cpuCount) CPU, \(m.memorySize / (1024 * 1024)) MB, "
+            "updated \(updated.name): backend=\(m.effectiveBackend.rawValue), \(m.cpuCount) CPU, \(memDesc), "
                 + "net=\(VPhoneNetworking.describe(m.networkConfig))",
         )
     }
@@ -510,6 +546,22 @@ struct VPhoneVirtualMachineConfigCommand: ParsableCommand {
                 capture: bluetoothCapture, noCapture: noBluetoothCapture)
         } catch let conflict as VPhoneBluetoothFlags.Conflict {
             throw ValidationError(conflict.description)
+        }
+    }
+
+    static func parseMinimumMemoryMB(_ raw: String) throws -> UInt64? {
+        switch raw.lowercased() {
+        case "off", "none", "0":
+            return nil
+        default:
+            guard let mb = UInt64(raw) else {
+                throw ValidationError("--memory-min expects a size in MB (e.g. 4096) or off.")
+            }
+            let minAllowedMB = VPhoneVirtualMachineManifest.minimumAllowedElasticMemorySize / (1024 * 1024)
+            guard mb >= minAllowedMB else {
+                throw ValidationError("--memory-min must be at least \(minAllowedMB) MB, or off.")
+            }
+            return mb
         }
     }
 

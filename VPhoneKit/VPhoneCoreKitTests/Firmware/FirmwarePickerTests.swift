@@ -10,8 +10,8 @@ struct FirmwarePickerTests {
 
     // MARK: - Catalog integrity
 
-    @Test func `catalog has twenty eight pairings`() {
-        #expect(VPhoneFirmwareCatalog.pairings.count == 28)
+    @Test func `catalog has twenty nine pairings`() {
+        #expect(VPhoneFirmwareCatalog.pairings.count == 29)
     }
 
     @Test func `every pairing is populated`() {
@@ -24,11 +24,11 @@ struct FirmwarePickerTests {
         }
     }
 
-    @Test func `cloud OS options are distinct in first seen order, the research board ones last`() {
+    @Test func `cloud OS options are distinct in first seen order, the research board ones not yet listed last`() {
         let opts = VPhoneFirmwareCatalog.cloudOSOptions
         #expect(opts.map(\.name) == [
             "cloudOS 26.1", "cloudOS 26.2", "cloudOS 26.3", "cloudOS 26.4",
-            "cloudOS 26.4 (23E244)", "cloudOS 26.5 (23F75)", "cloudOS 26.6 (23G71)", "cloudOS 26.7 (23H20)", "cloudOS 27.2 (24B115)",
+            "cloudOS 27.2 (24B115)", "cloudOS 26.4 (23E244)", "cloudOS 26.5 (23F75)", "cloudOS 26.6 (23G71)", "cloudOS 26.7 (23H20)",
         ])
         #expect(Set(opts.map(\.url)).count == opts.count) // no dup URLs
     }
@@ -141,7 +141,7 @@ struct FirmwarePickerTests {
             write: { lines.append($0) },
         )
         let menu = lines.filter { $0.hasPrefix("  [") }
-        #expect(menu.count == 28)
+        #expect(menu.count == 29)
         // Label text starts in one column regardless of 1- vs 2-digit index.
         let labelStarts = Set(menu.map { $0.range(of: "] ")!.upperBound.utf16Offset(in: $0) })
         #expect(labelStarts.count == 1)

@@ -104,6 +104,7 @@ enum VPhoneCustomFirmwareDyldSharedCacheVerbs {
             VPhoneCustomFirmwarePatchIOS16MachPortsCommand.self,
             VPhoneCustomFirmwarePrepareIOS16SurfaceCommand.self,
             VPhoneCustomFirmwarePrepareIOS16FramebufferCommand.self,
+            VPhoneCustomFirmwarePrepareVideoDecoderCommand.self,
             VPhoneCustomFirmwarePatchIOMFBForceKernCommand.self,
             VPhoneCustomFirmwarePatchQuartzCoreUnrotatedFramebufferCommand.self,
             VPhoneCustomFirmwarePatchDyldSharedCacheMaxSlideCommand.self,
@@ -600,9 +601,9 @@ struct VPhoneCustomFirmwarePatchIOMFBSwapEndCommand: ParsableCommand {
         whose SwapEnd no longer has that shape is an error, not a silent skip.
 
         --target-size takes the size the base kernel accepts, in any base
-        `int(x, 0)` reads (the installers pass 0x560). Default is 0x588, the
-        26.4 base's. iOS 27 is not patched this way at all — see
-        `patch-iomfb-force-kern`.
+        `int(x, 0)` reads. Default is 0x588 for a stock 26.4 base. Legacy
+        installs pass 0x560. HomeView 27.3 uses 0x6e0 together with
+        `patch-iomfb-force-kern` and the 27 kernel swap handler.
 
         Already-correct is a no-op that still re-attests, so re-running over a
         patched cache is safe.
@@ -716,6 +717,19 @@ struct VPhoneCustomFirmwarePrepareIOS16SurfaceCommand: ParsableCommand {
     @Argument(transform: URL.init(fileURLWithPath:)) var output: URL
     func run() throws {
         let metadata = try DyldSharedCacheIOS16SurfaceAdapter.metadata(directory: chunksDirectory)
+        try metadata.write(to: output, options: .atomic)
+    }
+}
+
+struct VPhoneCustomFirmwarePrepareVideoDecoderCommand: ParsableCommand {
+    static let configuration = CommandConfiguration(
+        commandName: "prepare-video-decoder",
+        abstract: "Prepare UUID-checked runtime metadata for the PV video decoder compatibility patch"
+    )
+    @Argument(transform: URL.init(fileURLWithPath:)) var chunksDirectory: URL
+    @Argument(transform: URL.init(fileURLWithPath:)) var output: URL
+    func run() throws {
+        let metadata = try DyldSharedCacheVideoDecodeMetadata.metadata(directory: chunksDirectory)
         try metadata.write(to: output, options: .atomic)
     }
 }
@@ -1090,11 +1104,21 @@ struct VPhoneCustomFirmwareDyldSharedCacheRevertCommand: ParsableCommand {
 
     func run() throws {
         let url = URL(fileURLWithPath: undoLog)
-        guard let log = try DyldSharedCacheUndoLog.load(log: url) else {
+        guard let stored = try DyldSharedCacheUndoLog.load(log: url) else {
             print("  [=] no dyld undo log at \(undoLog); nothing to revert")
             return
         }
         let wanted = Set(patches)
+        guard !wanted.intersection(stored.patchIDs).isEmpty else {
+            print("  [=] dyld undo log has no records for the patches to revert; nothing to do")
+            return
+        }
+        // Normalize before restoring any patch. Reverting a separate patch
+        // also removes the record that identifies its false X1 entries.
+        let log = try stored.convertingRunsToWords(
+            of: DyldSharedCacheArm64eX1BootstrapPatcher.wordUndoPatchIDs,
+            in: chunksDirectory,
+        ) ?? stored
         let present = wanted.intersection(log.patchIDs)
         guard !present.isEmpty else {
             print("  [=] dyld undo log has no records for the patches to revert; nothing to do")
@@ -1140,8 +1164,8 @@ struct VPhoneCustomFirmwareDyldSharedCacheRevertCommand: ParsableCommand {
 /// earlier into words, once. Those runs are gigabytes of originals, and every cache verb
 /// that records anything decodes and re-encodes the whole log; the words keep
 /// only the instructions the lowering changed, in the file beside it.
-/// `cfw install` and `cfw update-environment` invoke this before the cache
-/// patches; it is not a verb a researcher reaches for by hand.
+/// Also repairs logs converted before ownership was checked.
+/// `cfw install` and `cfw update-environment` invoke this before the cache patches.
 struct VPhoneCustomFirmwareDyldSharedCacheUndoWordsCommand: ParsableCommand {
     static let configuration = CommandConfiguration(
         commandName: "patch-dsc-undo-words",
@@ -1173,7 +1197,13 @@ struct VPhoneCustomFirmwareDyldSharedCacheUndoWordsCommand: ParsableCommand {
             chmod(wordsPath, metadata.st_mode & 0o7777)
             chown(wordsPath, metadata.st_uid, metadata.st_gid)
         }
+        let runs = log.records.count - converted.records.count
         let words = converted.words.values.reduce(0) { $0 + $1.count }
-        print("  [+] dyld undo log: \(log.records.count - converted.records.count) X1 page run(s) kept as \(words) instruction(s)")
+        if runs > 0 {
+            print("  [+] dyld undo log: \(runs) X1 page run(s) kept as \(words) instruction(s)")
+        } else {
+            let removed = log.words.values.reduce(0) { $0 + $1.count } - words
+            print("  [+] dyld undo log: removed \(removed) instruction(s) owned by other patches from the X1 undo")
+        }
     }
 }

@@ -38,9 +38,21 @@ require_signed_macho() {
     }
 }
 
-for name in vphone-vm vphone-cli vphone-escalator libswiftCompatibilitySpan.vphone.dylib libvphone-kmutil-shim.dylib; do
+for name in vphone-vm vphone-hv vphone-cli vphone-escalator libswiftCompatibilitySpan.vphone.dylib libvphone-kmutil-shim.dylib; do
     require_signed_macho "$macos/$name"
 done
+x1_probe="${TMPDIR:-/tmp}/vp-validate-x1.$$.o"
+if /usr/bin/xcrun clang -arch arm64e.x1 -x c -c /dev/null -o "$x1_probe" 2>/dev/null; then
+    /bin/rm -f "$x1_probe"
+    for name in vphone-escalator libvphone-kmutil-shim.dylib; do
+        archs=" $(/usr/bin/lipo -archs "$macos/$name") "
+        [[ "$archs" == *" arm64e "* && "$archs" == *" arm64e.x1 "* ]] || {
+            print -u2 "Missing arm64e or arm64e.x1 slice in Contents/MacOS/$name:$archs"
+            exit 1
+        }
+    done
+fi
+/bin/rm -f "$x1_probe"
 require_signed_macho "$frameworks/VPhonePatchKit.framework/Versions/A/VPhonePatchKit"
 # The terminal reads these through Bundle.module, which searches
 # VPhone.bundle's Contents/Resources and root, never Contents/MacOS, and traps
@@ -181,8 +193,8 @@ if /usr/bin/grep -q 'AVPSEPBooter-' "$resources/OpenSEP/OpenSEP.bin"; then
     exit 1
 fi
 
-for name in vphoned vphoned-tvos vphoned-watchos libvphonetvsetupfocus.dylib libswiftCompatibilitySpan.dylib launchdhook-vphone.dylib SystemHook-vphone.dylib libcamfix.dylib \
-    libvcamcaptured.dylib libmisfix.dylib libhapticsfix.dylib libbatteryhealthfix.dylib libdevicehubfix.dylib libdevicename.dylib \
+for name in vphoned vphoned-tvos vphoned-watchos libvphonetvsetupfocus.dylib libvphonehomeview.dylib libswiftCompatibilitySpan.dylib launchdhook-vphone.dylib SystemHook-vphone.dylib libcamfix.dylib \
+    libvcamcaptured.dylib libmisfix.dylib libhapticsfix.dylib libvphonevideodecode.dylib libbatteryhealthfix.dylib libdevicehubfix.dylib libdevicename.dylib \
     libprefsfix.dylib libsigninfix.dylib libvphoneios17desktop.dylib libvphoneios16migration.dylib libvphoneios16desktop.dylib libvphonegyro.dylib libvphoneaccelerometer.dylib libvphonehinge.dylib libvphonefoldguard.dylib libvphonefolddisplay.dylib libvphoneattitude.dylib libvphonehomepoddisplay.dylib libvphonecryptexstaging.dylib libvphoneinstallpersona.dylib libvphonehomepodmisfix.dylib vphone-homepod-setup libAppleParavirtCompilerPluginIOGPUFamily.dylib; do
     require_signed_macho "$guest/$name"
 done
@@ -269,7 +281,7 @@ while IFS= read -r file; do
         "$frameworks/"*)
             [[ "$platform" != IOS ]] || { print -u2 "iOS binary in Contents/Frameworks: ${file#$bundle/}"; exit 1; }
             ;;
-        "$guest/vphoned-tvos"|"$guest/libvphonetvsetupfocus.dylib"|"$guest/libvphonehomepoddisplay.dylib"|"$guest/libvphonecryptexstaging.dylib"|"$guest/libvphoneinstallpersona.dylib"|"$guest/libvphonehomepodmisfix.dylib"|"$guest/vphone-homepod-setup")
+        "$guest/vphoned-tvos"|"$guest/libvphonetvsetupfocus.dylib"|"$guest/libvphonehomeview.dylib"|"$guest/libvphonehomepoddisplay.dylib"|"$guest/libvphonecryptexstaging.dylib"|"$guest/libvphoneinstallpersona.dylib"|"$guest/libvphonehomepodmisfix.dylib"|"$guest/vphone-homepod-setup")
             # tvOS dyld refuses an iOS-platform daemon on an Apple TV guest.
             [[ "$platform" == TVOS ]] || { print -u2 "Non-tvOS binary: ${file#$bundle/}"; exit 1; }
             ;;
@@ -302,6 +314,20 @@ vm_entitlements="$(/usr/bin/codesign -d --entitlements - --xml "$macos/vphone-vm
     print -u2 "Guest daemon entitlements leaked into vphone-vm"
     exit 1
 }
+hv_entitlements="$(/usr/bin/codesign -d --entitlements - --xml "$macos/vphone-hv" 2>/dev/null)"
+[[ "$hv_entitlements" == *'com.apple.security.hypervisor'* ]] || {
+    print -u2 "vphone-hv public hypervisor entitlement is missing"
+    exit 1
+}
+[[ "$hv_entitlements" != *'com.apple.private.virtualization'* &&
+    "$hv_entitlements" != *'com.apple.security.virtualization'* &&
+    "$hv_entitlements" != *'com.apple.vm.networking'* &&
+    "$hv_entitlements" != *'com.apple.security.cs.debugger'* &&
+    "$hv_entitlements" != *'com.apple.private.bmk.allow'* &&
+    "$hv_entitlements" != *'com.apple.CommCenter.fine-grained'* ]] || {
+    print -u2 "Unexpected private entitlements on vphone-hv"
+    exit 1
+}
 for daemon in vphoned vphoned-tvos vphoned-watchos vphoned-visionos; do
     daemon_entitlements="$(/usr/bin/codesign -d --entitlements - --xml "$guest/$daemon" 2>/dev/null)"
     if [[ "$daemon" == vphoned-visionos ]]; then
@@ -326,7 +352,7 @@ for name in vphone-cli vphone-escalator ../Helpers/VPhoneLocation.app/Contents/M
     }
 done
 
-for name in vphone-vm vphone-cli vphone-escalator ../Helpers/VPhoneLocation.app/Contents/MacOS/vphone-location; do
+for name in vphone-vm vphone-hv vphone-cli vphone-escalator ../Helpers/VPhoneLocation.app/Contents/MacOS/vphone-location; do
     /usr/bin/otool -L "$macos/$name" | /usr/bin/awk 'NR > 1 {print $1}' |
     while IFS= read -r dependency; do
         case "$dependency" in

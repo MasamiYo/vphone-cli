@@ -65,6 +65,33 @@ enum VPhoneRuntimeVersion {
     }
 }
 
+/// The virtualization backend used to boot a VM.
+///
+/// `hypervisor` (`vphone-hv`) is the default Full-SIP backend requiring only
+/// the public `com.apple.security.hypervisor` entitlement. `pv3` (`vphone-vm`)
+/// is the legacy Virtualization.framework PV=3 backend for DFU restore and
+/// advanced security-research modes.
+public enum VPhoneBackend: String, Codable, CaseIterable, Sendable {
+    case hypervisor
+    case pv3
+
+    public static let `default`: VPhoneBackend = .hypervisor
+
+    public var executableName: String {
+        switch self {
+        case .hypervisor: "vphone-hv"
+        case .pv3: "vphone-vm"
+        }
+    }
+
+    public var displayName: String {
+        switch self {
+        case .hypervisor: "Hypervisor (vphone-hv, Full-SIP)"
+        case .pv3: "Virtualization PV=3 (vphone-vm)"
+        }
+    }
+}
+
 /// VPhoneVirtualMachineManifest represents the on-disk VM configuration manifest.
 /// Structure extends security-pcc's VMBundle.Config format with a vphone schema marker.
 public struct VPhoneVirtualMachineManifest: Codable, Sendable {
@@ -89,8 +116,18 @@ public struct VPhoneVirtualMachineManifest: Codable, Sendable {
     /// CPU core count
     public let cpuCount: UInt
 
-    /// Memory size in bytes
+    /// Memory size in bytes (maximum / burst ceiling)
     public let memorySize: UInt64
+
+    /// Elastic memory floor in bytes for VirtIO balloon boot-ceiling and
+    /// steady-state reclaim. Missing (`nil`) in older manifests or when no
+    /// persistent boot ceiling is set.
+    public let minimumMemorySize: UInt64?
+
+    /// Lowest allowed elastic memory floor (1.5 GiB), keeping XNU, SpringBoard,
+    /// and trimmed system daemons above Jetsam thresholds while allowing small
+    /// 2-4 GiB guests to reclaim idle RAM.
+    public static let minimumAllowedElasticMemorySize: UInt64 = 1536 * 1024 * 1024
 
     /// Missing in older manifests, which keep the original USB keyboard.
     public let hardwareKeyboardEnabled: Bool?
@@ -147,6 +184,12 @@ public struct VPhoneVirtualMachineManifest: Codable, Sendable {
     public var capturesBluetooth: Bool {
         bluetoothCapture ?? false
     }
+    // MARK: - Camera
+
+    /// The host camera sources and the guest camera sides each feeds. Nil
+    /// in manifests that never saved camera sources; empty when the VM has
+    /// none.
+    @LossyCameraSources public private(set) var cameraSources: [VPhoneCameraSource]?
 
     // MARK: - Display
 
@@ -186,6 +229,16 @@ public struct VPhoneVirtualMachineManifest: Codable, Sendable {
     /// The guest device `fw patch` presents in the device tree.
     public var guestDevice: VPhoneGuestDevice {
         VPhoneGuestDevice.named(guestProductType) ?? .default
+    }
+
+    // MARK: - Backend
+
+    /// Virtualization backend (`hypervisor` or `pv3`). Absent in manifests
+    /// created before `vphone-hv` existed, which default to `.hypervisor`.
+    public let backend: VPhoneBackend?
+
+    public var effectiveBackend: VPhoneBackend {
+        backend ?? .default
     }
 
     // MARK: - Nested Types
@@ -513,6 +566,7 @@ public struct VPhoneVirtualMachineManifest: Codable, Sendable {
         machineIdentifier: Data = Data(),
         cpuCount: UInt,
         memorySize: UInt64,
+        minimumMemorySize: UInt64? = nil,
         screenConfig: ScreenConfig = .default,
         networkConfig: NetworkConfig = .default,
         diskImage: String = "Disk.img",
@@ -526,6 +580,8 @@ public struct VPhoneVirtualMachineManifest: Codable, Sendable {
         holdsDeveloperTunnel: Bool? = nil,
         hardwareBluetooth: Bool? = nil,
         bluetoothCapture: Bool? = nil,
+        cameraSources: [VPhoneCameraSource]? = nil,
+        backend: VPhoneBackend? = nil,
     ) {
         schemaVersion = Self.currentSchemaVersion
         self.platformType = platformType
@@ -533,6 +589,7 @@ public struct VPhoneVirtualMachineManifest: Codable, Sendable {
         self.machineIdentifier = machineIdentifier
         self.cpuCount = cpuCount
         self.memorySize = memorySize
+        self.minimumMemorySize = minimumMemorySize
         self.screenConfig = screenConfig
         self.networkConfig = networkConfig
         self.diskImage = diskImage
@@ -546,6 +603,8 @@ public struct VPhoneVirtualMachineManifest: Codable, Sendable {
         self.holdsDeveloperTunnel = holdsDeveloperTunnel
         self.hardwareBluetooth = hardwareBluetooth
         self.bluetoothCapture = bluetoothCapture
+        self.cameraSources = cameraSources
+        self.backend = backend
     }
 
     // MARK: - Creation
@@ -563,12 +622,14 @@ public struct VPhoneVirtualMachineManifest: Codable, Sendable {
         cpuCount: UInt = 8,
         memoryMB: UInt64 = 8192,
         platformFusing: PlatformFusing? = nil,
+        backend: VPhoneBackend? = nil,
     ) -> VPhoneVirtualMachineManifest {
         VPhoneVirtualMachineManifest(
             platformFusing: platformFusing,
             cpuCount: cpuCount,
             memorySize: memoryMB * 1024 * 1024,
             romImages: .default,
+            backend: backend,
         )
     }
 
@@ -710,6 +771,7 @@ public struct VPhoneVirtualMachineManifest: Codable, Sendable {
     public func updating(
         cpuCount: UInt? = nil,
         memorySize: UInt64? = nil,
+        minimumMemorySize: UInt64?? = nil,
         machineIdentifier: Data? = nil,
         networkConfig: NetworkConfig? = nil,
         hardwareKeyboardEnabled: Bool? = nil,
@@ -718,6 +780,8 @@ public struct VPhoneVirtualMachineManifest: Codable, Sendable {
         holdsDeveloperTunnel: Bool? = nil,
         hardwareBluetooth: Bool? = nil,
         bluetoothCapture: Bool? = nil,
+        cameraSources: [VPhoneCameraSource]? = nil,
+        backend: VPhoneBackend? = nil,
     ) -> VPhoneVirtualMachineManifest {
         VPhoneVirtualMachineManifest(
             platformType: platformType,
@@ -725,6 +789,7 @@ public struct VPhoneVirtualMachineManifest: Codable, Sendable {
             machineIdentifier: machineIdentifier ?? self.machineIdentifier,
             cpuCount: cpuCount ?? self.cpuCount,
             memorySize: memorySize ?? self.memorySize,
+            minimumMemorySize: minimumMemorySize ?? self.minimumMemorySize,
             screenConfig: screenConfig,
             networkConfig: networkConfig ?? self.networkConfig,
             diskImage: diskImage,
@@ -738,6 +803,8 @@ public struct VPhoneVirtualMachineManifest: Codable, Sendable {
             holdsDeveloperTunnel: holdsDeveloperTunnel ?? self.holdsDeveloperTunnel,
             hardwareBluetooth: hardwareBluetooth ?? self.hardwareBluetooth,
             bluetoothCapture: bluetoothCapture ?? self.bluetoothCapture,
+            cameraSources: cameraSources ?? self.cameraSources,
+            backend: backend ?? self.backend,
         )
     }
 
@@ -749,6 +816,7 @@ public struct VPhoneVirtualMachineManifest: Codable, Sendable {
             machineIdentifier: machineIdentifier,
             cpuCount: cpuCount,
             memorySize: memorySize,
+            minimumMemorySize: minimumMemorySize,
             screenConfig: screenConfig,
             networkConfig: networkConfig,
             diskImage: diskImage,
@@ -762,6 +830,8 @@ public struct VPhoneVirtualMachineManifest: Codable, Sendable {
             holdsDeveloperTunnel: holdsDeveloperTunnel,
             hardwareBluetooth: hardwareBluetooth,
             bluetoothCapture: bluetoothCapture,
+            cameraSources: cameraSources,
+            backend: backend,
         )
     }
 
@@ -775,6 +845,7 @@ public struct VPhoneVirtualMachineManifest: Codable, Sendable {
             machineIdentifier: machineIdentifier,
             cpuCount: cpuCount,
             memorySize: memorySize,
+            minimumMemorySize: minimumMemorySize,
             screenConfig: device.screen,
             networkConfig: networkConfig,
             diskImage: diskImage,
@@ -788,6 +859,89 @@ public struct VPhoneVirtualMachineManifest: Codable, Sendable {
             holdsDeveloperTunnel: holdsDeveloperTunnel,
             hardwareBluetooth: hardwareBluetooth,
             bluetoothCapture: bluetoothCapture,
+            cameraSources: cameraSources,
+            backend: backend,
         )
+    }
+}
+
+// MARK: - Elastic Balloon Watermarks
+
+/// Adaptive closed-loop thresholds and step sizes for the VirtIO memory balloon
+/// controller, scaled to the guest's current active target memory so small
+/// 1.5-4 GiB guests settle cleanly at their floor without oscillating while
+/// 6-8 GiB+ guests keep the original headroom margins.
+public struct VPhoneBalloonWatermarks: Sendable, Equatable {
+    public let criticalThresholdBytes: UInt64
+    public let urgentDriftThresholdBytes: UInt64
+    public let burstThresholdBytes: UInt64
+    public let pressureReclaimThresholdBytes: UInt64
+    public let settleReclaimThresholdBytes: UInt64
+
+    public let criticalStepBytes: UInt64
+    public let burstStepBytes: UInt64
+    public let pressureStepBytes: UInt64
+    public let reclaimStepBytes: UInt64
+
+    public init(targetGuestMemoryBytes: UInt64, maxMemoryBytes: UInt64) {
+        let mib: UInt64 = 1024 * 1024
+        let smallTarget = targetGuestMemoryBytes <= 3072 * mib
+
+        criticalStepBytes = (smallTarget ? 512 : 1024) * mib
+        burstStepBytes = (smallTarget ? 256 : 512) * mib
+        pressureStepBytes = (smallTarget ? 256 : 512) * mib
+        reclaimStepBytes = (smallTarget ? 128 : 256) * mib
+
+        criticalThresholdBytes = Self.clamp(
+            (targetGuestMemoryBytes * 10) / 100,
+            min: 192 * mib,
+            max: 640 * mib,
+        )
+        urgentDriftThresholdBytes = Self.clamp(
+            (targetGuestMemoryBytes * 14) / 100,
+            min: 256 * mib,
+            max: 896 * mib,
+        )
+        burstThresholdBytes = Self.clamp(
+            (targetGuestMemoryBytes * 18) / 100,
+            min: 320 * mib,
+            max: 1152 * mib,
+        )
+
+        // Hysteresis margin absorbs integer-percent `kern.memorystatus_level`
+        // quantization (1% of `maxMemoryBytes`) so reclaiming one step never
+        // drops available RAM back into the burst-relief band.
+        let hysteresisMarginBytes = Self.clamp(
+            maxMemoryBytes / 32,
+            min: 128 * mib,
+            max: 256 * mib,
+        )
+        pressureReclaimThresholdBytes = burstThresholdBytes + pressureStepBytes + 128 * mib
+        settleReclaimThresholdBytes = burstThresholdBytes + reclaimStepBytes + hysteresisMarginBytes
+    }
+
+    private static func clamp(_ value: UInt64, min lower: UInt64, max upper: UInt64) -> UInt64 {
+        Swift.min(Swift.max(value, lower), upper)
+    }
+
+    /// Returns whether the host balloon controller needs periodic guest
+    /// `memory.pressure` polling. When false (no elastic floor, normal host
+    /// pressure, and zero inflated pages), the controller stays purely
+    /// event-driven with zero idle VSOCK wakeups.
+    public static func shouldPollGuestPressure(
+        driverReady: Bool,
+        autoMode: Bool,
+        hostPressureActive: Bool,
+        inflatedPages16K: Int,
+        targetPFNs: UInt32,
+        minimumFloorBytes: UInt64?,
+        memorySizeBytes: UInt64,
+    ) -> Bool {
+        guard driverReady else { return false }
+        if inflatedPages16K > 0 || targetPFNs > 0 { return true }
+        guard autoMode else { return false }
+        if hostPressureActive { return true }
+        if let floor = minimumFloorBytes, floor < memorySizeBytes { return true }
+        return false
     }
 }

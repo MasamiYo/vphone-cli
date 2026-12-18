@@ -65,22 +65,32 @@ Nothing is addressed by a fixed offset. The shim finds each site by
 instruction shape in `__TEXT,__text` and `__TEXT,__cstring`, and does nothing
 unless every step matches exactly once.
 
-1. The cstring `BTVirtualTransportRegisterCBs\n` (24A446: `0x100a370a5`).
+1. The cstring `BTVirtualTransportRegisterCBs\n` (24A446: `0x100a370a5`; 24A94425: `0x100a24da5`).
 2. The `adrp`/`add` pair that resolves to it; walk back at most 8 words to a
-   `pacibsp`. That is RegisterCBs (`0x1003c42a0`).
+   `pacibsp`, `pacibsppc` (`0xdac1a7fe`), or `pacnbibsppc` (`0xdac187fe`)
+   prologue. That is RegisterCBs (24A446: `0x1003c42a0`; 24A94425:
+   `0x1003bcf40`).
 3. In its first 64 words, `adrp xA; str xR, [xA, #off]` pairs with five targets
-   `S, S+8, ... S+32`. `S` is the slots address (`0x100c38328`).
-4. Unlock: a function whose first 8 words start the run `adrp xA; ldr wB, [xA,
-   #c]; subs wB, wB, #1; str wB, [xA, #c]; b.eq; adrp x0; add x0, x0, #m`. This
-   gives the counter and the mutex (`0x100010fe8`).
-5. Lock: a function with `adrp x0; add x0, x0, #m; bl; adrp xA; ldr wB, [xA,
-   #c]; add wB, wB, #1; str wB, [xA, #c]`, with the same counter and mutex
-   (`0x100003a30`).
+   `S, S+8, ... S+32`. `S` is the slots address (24A446: `0x100c38328`;
+   24A94425: `0x100c30328`).
+4. Unlock: a function starting with one of those prologues whose first 8 words
+   (before any subsequent prologue) start the run `adrp xA; ldr wB, [xA, #c];
+   subs wB, wB, #1; str wB, [xA, #c]; b.eq; adrp x0; add x0, x0, #m`. This gives
+   the counter and the mutex (24A446: `0x100010fe8`; 24A94425: `0x100010f84`).
+5. Lock: a function starting with one of those prologues with `adrp x0; add x0,
+   x0, #m; bl; adrp xA; ldr wB, [xA, #c]; add wB, wB, #1; str wB, [xA, #c]`,
+   with the same counter and mutex (24A446: `0x100003a30`; 24A94425:
+   `0x100003a30`).
 
-24A446 results: slots `0x100c38328`, lock `0x100003a30`, unlock
-`0x100010fe8`, mutex `0x100c25bf8`, counter `0x100c25c38`. The lock and unlock
-pointers are called as function pointers, so they are signed with a zero
-discriminator before use.
+24A446 (`arm64e`) results: slots `0x100c38328`, lock `0x100003a30`, unlock
+`0x100010fe8`, mutex `0x100c25bf8`, counter `0x100c25c38`.
+24A94425 (`arm64e.x1`) results: slots `0x100c30328`, lock `0x100003a30`, unlock
+`0x100010f84`, mutex `0x100c1dbf8`, counter `0x100c1dc38`. Accepting `pacibsppc`
+and `pacnbibsppc` is required both on native X1 hosts and on non-X1 hosts where
+`libvphonebthci.dylib`'s constructor inspects `bluetoothd`'s `__TEXT,__text`
+before lazy X1 exception lowering executes any of those three functions. The
+lock and unlock pointers are called as function pointers, so they are signed
+with a zero discriminator before use.
 
 ## USB transport
 
@@ -131,6 +141,44 @@ relayed by vphoned's generic port tunnel. It was dropped for two reasons: any gu
 including an app, can connect to a loopback port, and `LOCAL_PEERCRED` on a
 TCP socket succeeds with a garbage uid, so the listener cannot tell who
 connected.
+
+## Controller identity
+
+On an iPhone14,5 guest running 24A446, bluetoothd reported the ESP32 as
+the active controller while AudioDeviceManager used the VM address. During
+two AirPods 4 pairing attempts, accessoryd accepted the certificate chain
+but reported `SecKeyVerifySignature` error −67808. Offline verification
+of both original signatures succeeded when the last six bytes of each
+verification input contained the controller address. The radio had sent
+and received the complete exchange.
+
+The host observes a successful H4 Read BD_ADDR Command Complete (opcode
+`0x1009`) from either backend. It forwards the original event unchanged.
+The address is public and stable across LE privacy rotations. The six
+octets on the wire are in reverse order relative to the device tree.
+
+With `system-bluetoothd-exp-hci_transport` installed, the VM downloads the
+unique Preboot tree through vphoned. Its sibling CLI checks the selection
+and edits a private copy. The two addresses must be the known SysCfg
+placeholders or match the host's marker. Only a changed tree is uploaded,
+using vphoned's atomic file transfer. The update preserves the IMG4 manifest,
+the ECID, the network adapter and Wi-Fi identity. A boot without a controller
+restores the original placeholders on a marked tree.
+
+iBoot has already published the tree by the time the controller answers.
+Restart once after the first synchronization or a change of controller
+before pairing accessories. The GUI offers a restart and headless boots
+log it. Subsequent boots with the same controller leave the file alone.
+Existing pairing results can be cached, so a new verification may require
+forgetting and pairing the accessory again.
+
+In a live test on 2026-12-15, the first boot with the serial ESP32 updated
+the two fields. After a cold start, AudioDeviceManager reported the same
+local address as bluetoothd's powered-on controller. The host found no
+change to make. A CoreBluetooth client in the guest verified 64 GATT
+write/read exchanges across two connections to a Mac peripheral. The
+existing AirPods pairing was left in place, so the guest did not perform
+a fresh accessory verification during this test.
 
 ## Capture
 
@@ -272,5 +320,12 @@ and the CSR8510 held by another guest:
 ## Verification
 
 The chipset site, the callback table and the locator results above were read
-from the 24A446 binary. The sandbox, channel and peer-check results were
-observed on a live guest.
+from the 24A446 (`arm64e`) and 24A94425 (`arm64e.x1`) binaries. The sandbox,
+channel and peer-check results were observed on a live 24A446 guest; on a live
+`iPhone19,4` 27.1 (`24A94425`, `arm64e.x1`) guest with a `CSR8510 A10`
+(`0a12:0001`) dongle, `/private/var/mobile/vphone-bthci.sock` came up with mode
+`0600`, `bluetoothd` stayed up with 0 crashes, `device.info` answered without
+blocking, Settings › Bluetooth discovered nearby BLE and Classic BR/EDR
+devices, and `bluetooth-hci.btsnoop` captured 5,396 packets (153 TX commands,
+5,243 RX events; 144 Command Complete and 9 Command Status records, 0 non-zero
+statuses; 5,082 LE Advertising Reports and 1 Inquiry Result).

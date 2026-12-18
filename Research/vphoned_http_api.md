@@ -237,11 +237,12 @@ until `apps.refresh` is called.
 repairs the record for a bootstrap already identified by the completion marker
 without running another install. The reply includes the tag,
 bootstrap path, registration record, and launchd status. A successful bootstrap
-writes `/private/var/db/vphoned/bootstrap.json` on the writable data volume;
+writes `/private/var/db/vphoned/bootstrap.plist` on the writable data volume;
 later requests refuse to bootstrap again while that record describes an installed
-bootstrap. Older records beside the vphoned binary are read when no data-volume
-record exists. Uninstall writes a tombstone so a legacy record on a read-only
-system volume cannot reappear.
+bootstrap. Without it, an earlier JSON record (`bootstrap.json` there, or
+`.vphoned-boostrap-completed` beside the vphoned binary) is converted to the
+property list and `bootstrap.json` is removed. Uninstall writes a tombstone so a
+legacy record on a read-only system volume cannot reappear.
 The VM window exposes the same operation at Guest > Install Bootstrap…;
 choose Rootless or RootHide in the confirmation sheet. The item is enabled
 when vphoned advertises `bootstrap_install`. Its sheet polls
@@ -546,10 +547,13 @@ duplicates remain visible because the two sources have no stable join key.
 The VM GUI uses HTTP over
 VSOCK 1339 directly; host TCP forwarding is opt-in. The former length-prefixed
 VSOCK 1337 protocol and duplicate ObjC command handlers have been removed.
-The 1338 virtual camera stream remains. mobile owns
-`/var/mobile/Media/SimulatedCamera`. vphoned opens that directory, its
-`vphone-vcam-frame.shm` frame file and its `vphone-vcam.log` log with
-`openat` and `O_NOFOLLOW`. It opens the log once at startup. An entry that
+The 1338 virtual camera stream remains. Each frame's JSON header carries
+`"cams"`: `[0]` (Back), `[1]` (Front) or `[0,1]`; a header without it means
+`[0,1]`, and an invalid value drops that frame but keeps the connection.
+mobile owns `/var/mobile/Media/SimulatedCamera`. vphoned opens that
+directory, its two frame files (`vphone-vcam-frame.shm` for camera 0 and
+`vphone-vcam-frame-front.shm` for camera 1) and its `vphone-vcam.log` log
+with `openat` and `O_NOFOLLOW`. It opens the log once at startup. An entry that
 is not a root-owned regular file with one link is removed and created again
 exclusively. Only after that does vphoned resize, chmod or map it.
 At startup, the host compares the signed daemon hash from `/v1/health`; an update is uploaded through HTTP,
@@ -592,7 +596,7 @@ request carries `"force": true`.
 | Preferences, clipboard, location | `settings.get/set/delete`, `clipboard.get/set/clear`, `location.set/clear/current/services {enabled?}` |
 | Motion | `motion.gyroscope.get`, `motion.gyroscope.set {x,y,z,enabled?}`, `motion.gyroscope.clear` (capability `motion_gyroscope`; finite JSON numbers in [-1000,1000] rad/s, all axes required; `enabled` defaults to true and must be a JSON Boolean; capability `motion_gyroscope_toggle` supports disabling while retaining configured axes; HID provider status is not proof of CoreMotion app delivery) |
 | Keychain | `keychain.list {class?}`, `add`, `delete`, `get`, `update`, `database` |
-| Device attitude | `motion.attitude.get`, `motion.attitude.set {roll,pitch,yaw,enabled?}`, `motion.attitude.clear` (capability `motion_attitude`; degrees: roll/yaw [-180,180], pitch [-90,90], all finite JSON numbers required; `enabled` defaults to true, false retains angles; clear disables and zeros; stationary XArbitraryZVertical Core Motion pose; library presence does not prove app delivery; see `Guest/virtual_attitude.md`) |
+| Device attitude | `motion.attitude.get`, `motion.attitude.set {roll,pitch,yaw,enabled?}`, `motion.attitude.clear` (capability `motion_attitude`; degrees: roll/yaw [-180,180], pitch [-90,90], all finite JSON numbers required; `enabled` defaults to true, false retains angles; clear disables and zeros; stationary Core Motion pose in all four reference frames, `reference_frame` reports the default (`xArbitraryZVertical`), yaw from the frame's X axis (north in the north frames); library presence does not prove app delivery; see `Guest/virtual_attitude.md`) |
 | Packages (read-only) | `packages.list`, `status`, `info {path}`, `compare`, `tweaks`, `repos` |
 | Bootstrap | `bootstrap.install {layout}`, `bootstrap.status`, `bootstrap.inspect`, `bootstrap.uninstall {jbroot, force}`, `bootstrap.firmware` (see above) |
 | Environment | `environment.status`, `environment.install {libraries: [{name, sha256}]}` (see below) |
@@ -730,9 +734,13 @@ sends a new one only when it moves. A preset or a replay pauses sync for that
 run without changing the setting.
 
 `input.pointer` and `input.scroll` (capabilities `pointer_scroll` and
-`pointer_buttons`, iPad guests only; REST `POST /v1/input/pointer`,
-`POST /v1/input/scroll`) point, click and scroll the way an iPad with a
-trackpad does, instead of with a finger. They drive IcliKit's virtual
+`pointer_buttons`, advertised by iPads and opted-in iPhones; REST
+`POST /v1/input/pointer`, `POST /v1/input/scroll`) point, click and scroll the
+way an iPad with a trackpad does, instead of with a finger. iOS acts on them on
+an iPad, and on an iPhone only with AssistiveTouch on, whether or not the
+iPhone advertises them. Both methods answer `unavailable`, sending nothing,
+when AssistiveTouch is off or cannot be read on an iPhone, and on every other
+guest. They drive IcliKit's virtual
 pointing device (`pointerMove`, `pointerScroll`; a HID user device with an
 absolute position, `Sources/IcliPrivate/Pointer.m` in icli), which vphoned
 creates on first use and keeps while it runs; iPadOS then shows a pointer,
@@ -1788,9 +1796,11 @@ released. Trackpad-to-touch replay remains a separate setting. Outside
 capture, an iPad's pointer follows the mouse in Device → Mouse Over Display →
 Guest Pointer (the default); an opted-in iPhone's does not. See
 `Research/Guest/trackpad_gesture_mapping.md`.
-This only advertises/forwards input; it does not enable AssistiveTouch or
-promise iOS will show a pointer. The inner Duo display's pointer mapping is
-not established by this opt-in.
+This only advertises the capabilities; it does not enable AssistiveTouch.
+While AssistiveTouch is off or unreadable, `input.pointer` and `input.scroll`
+answer `unavailable` with or without the opt-in; turn it on with
+`accessibility.set {"feature":"assistive_touch","value":true}`. The inner Duo
+display's pointer mapping is not established by this opt-in.
 
 ### Optional Duo external display (local extension, 2026-10-29)
 

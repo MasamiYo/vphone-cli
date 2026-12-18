@@ -605,6 +605,29 @@ struct IM4PPayloadParityTests {
 }
 
 struct FirmwarePipelineTests {
+    @Test(arguments: ["27.2", "27.3"])
+    func `HomeView replaces only the HD restore userland`(version: String) throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        try VPhoneVirtualMachineManifest.newVM().updating(guestDevice: .homeAccessory17_2)
+            .write(to: root.appendingPathComponent("config.plist"))
+        let native = version == "27.3"
+        let products = native ? ["HomeAccessory17,1", "HomeAccessory17,2"] : ["AppleTV5,3"]
+        try PropertyListEncoder().encode(["SupportedProductTypes": products])
+            .write(to: root.appendingPathComponent("iPhone-BuildManifest.plist"))
+        let pipeline = FirmwarePipeline(vmDirectory: root, variant: .jb, verbose: false,
+                                        preset: FirmwarePatchSetCatalog.homeViewPreset)
+        let base = VPhoneVersion(version), cloud = VPhoneVersion("26.4")
+        let plan = try #require(try pipeline.resolvePlan(iOSBase: base, cloudOS: cloud))
+        try pipeline.resolveFirmwareApplicability(restoreDir: root, iOSBase: base, cloudOS: cloud, plan: plan)
+        let recorded = VPhoneVirtualMachinePatchPlan(plan: plan, iOSBase: base, cloudOS: cloud,
+                                                     notApplicablePatches: pipeline.notApplicablePatches)
+        #expect(pipeline.readGuestDevice(root) == .homeAccessory17_2)
+        #expect(recorded.isEnabled(FirmwareGuestSystemPatchSet.tvOTAUserland) == !native)
+        #expect(recorded.notApplicablePatches.contains(FirmwareGuestSystemPatchSet.tvOTAUserland) == native)
+    }
+
     @Test func `public JB includes the former EXP device tree patchers, not the hv_vmm rename`() throws {
         let root = URL(fileURLWithPath: NSTemporaryDirectory())
         let pipeline = FirmwarePipeline(vmDirectory: root, variant: .jb, verbose: false)
@@ -651,6 +674,51 @@ struct FirmwarePipelineTests {
         let standard = try patched(FirmwarePatchSetCatalog.standardPreset)
         #expect(!standard.contains("Filesystem"))
         #expect(!standard.contains("Manifest"))
+
+        // On iOS 27, minimal builds a kernel patcher only for an arm64e.x1 guest;
+        // plain arm64e guests mark kernel-boot-arm64e_x1 not-applicable and keep
+        // a stock kernel.
+        func minimalComponents27(for device: VPhoneGuestDevice) throws -> (components: [String], notApplicable: Set<String>) {
+            let vmDir = URL(fileURLWithPath: NSTemporaryDirectory())
+                .appendingPathComponent("minimal-27-\(UUID().uuidString)", isDirectory: true)
+            try FileManager.default.createDirectory(at: vmDir, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: vmDir) }
+            try VPhoneVirtualMachineManifest.newVM().updating(guestDevice: device)
+                .write(to: vmDir.appendingPathComponent("config.plist"))
+            let plan = try VPhonePatchPlan.resolve(
+                preset: FirmwarePatchSetCatalog.minimalPreset,
+                patchSets: FirmwarePatchSetCatalog.bundled,
+                iOSBase: VPhoneVersion("27.2"),
+                cloudOS: VPhoneVersion("27.2"),
+            )
+            let pipeline = FirmwarePipeline(vmDirectory: vmDir, variant: .jb, verbose: false)
+            try pipeline.resolveFirmwareApplicability(
+                restoreDir: vmDir,
+                iOSBase: VPhoneVersion("27.2"),
+                cloudOS: VPhoneVersion("27.2"),
+                plan: plan,
+            )
+            let gate = VPhonePatchGate(
+                declared: Set(plan.declarations.map(\.identifier)),
+                enabled: plan.enabled.subtracting(pipeline.notApplicablePatches),
+            )
+            let names = try pipeline.buildComponentList(
+                restoreDir: vmDir,
+                iOSBase: VPhoneVersion("27.2"),
+                plan: plan,
+                gate: gate,
+            )
+            .filter { !$0.patcherFactories.isEmpty }
+            .map(\.name)
+            return (names, pipeline.notApplicablePatches)
+        }
+        let plain27 = try minimalComponents27(for: .iPhone17_3)
+        #expect(!plain27.components.contains("kernelcache"))
+        #expect(plain27.notApplicable.contains("kernel-boot-arm64e_x1"))
+
+        let duo27 = try minimalComponents27(for: .iPhone19_4)
+        #expect(duo27.components.contains("kernelcache"))
+        #expect(!duo27.notApplicable.contains("kernel-boot-arm64e_x1"))
     }
 
     @Test func `standard turns the paravirtual user-client allowlist on before 27`() throws {

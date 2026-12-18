@@ -23,8 +23,11 @@ import VPhoneCoreKit
 /// color JPEG of the current screen (unless `"screen":false` is sent).
 ///
 /// Supported commands:
-///   {"t":"screenshot"}                          → full-res save to Desktop (or explicit path)
-///   {"t":"screenshot","path":"/tmp/shot.png"}   → save to explicit path (PNG/JPEG by extension)
+///   {"t":"screenshot"}                          → full-res JPEG save to Desktop, compact preview, and `result.screen`
+///   {"t":"screenshot","save":false}             → compact preview and `result.screen` without writing a file
+///   {"t":"screenshot","path":"/tmp/shot.png"}   → save to explicit path (lossless PNG from the display when upright
+///                                                 and full-panel; JPEG/PNG fallback otherwise)
+///   {"t":"screenshot","format":"png"}           → save PNG to Desktop (lossless when upright and full-panel)
 ///   {"t":"tap","x":645,"y":1398}                → tap at pixel coordinates
 ///   {"t":"swipe","x1":645,"y1":2600,"x2":645,"y2":1400,"ms":300}  → swipe
 ///   {"t":"key","name":"home"}                   → hardware key (home/power/volup/voldown)
@@ -49,6 +52,9 @@ import VPhoneCoreKit
 ///                                                 directory. The file replaces `local` only once complete
 ///   {"t":"network"}                             → the NIC's state, in `"result"`
 ///   {"t":"network","link":"down"}               → unplug (`up` replugs); not saved
+///   {"t":"balloon"}                             → VirtIO memory balloon telemetry in `"result"`
+///   {"t":"balloon","target_mb":4096}            → set target guest RAM in MiB (pauses auto unless `"auto":true`)
+///   {"t":"balloon","min_mb":4096,"auto":true}   → set elastic floor in MiB and enable closed-loop watermark control
 ///   {"t":"pause"}                               → stops the guest where it is (see `VPhoneVirtualMachine.pause()`);
 ///                                                 requests that need the guest fail until `{"t":"resume"}`.
 ///                                                 Both do nothing when the guest is already so, and send no
@@ -77,7 +83,7 @@ import VPhoneCoreKit
 ///                                                 `resume_error` when the dump was saved but the guest
 ///                                                 could not be resumed
 ///
-/// All commands except "screenshot", "rpc", "push", "pull", "network",
+/// All commands except "screenshot", "rpc", "push", "pull", "network", "balloon",
 /// "memory.dump" and "process.dump" wait briefly then capture a compact screen image returned as
 /// `"image":"<base64>"` in the response.
 /// Pass `"screen":false` to skip the capture; "rpc" captures only when sent
@@ -100,6 +106,8 @@ class VPhoneHostAutomationServer {
 
     private let socketPath: String
     private var listenFD: Int32 = -1
+    private var isStopped = false
+    private var inFlightTasks: [UUID: Task<Void, Never>] = [:]
     private let acceptQueue = DispatchQueue(label: "vphone.hostcontrol.accept")
     private nonisolated static let clientQueue = DispatchQueue(
         label: "vphone.hostcontrol.client",
@@ -142,6 +150,7 @@ class VPhoneHostAutomationServer {
         self.screenWidth = screenWidth
         self.screenHeight = screenHeight
 
+        isStopped = false
         unlink(socketPath)
 
         let fd = socket(AF_UNIX, SOCK_STREAM, 0)
@@ -199,6 +208,7 @@ class VPhoneHostAutomationServer {
     }
 
     func stop() {
+        isStopped = true
         if listenFD >= 0 {
             // Wake the blocked accept before a VM restart creates a new socket.
             shutdown(listenFD, SHUT_RDWR)
@@ -206,6 +216,36 @@ class VPhoneHostAutomationServer {
             listenFD = -1
         }
         unlink(socketPath)
+    }
+
+    /// Stops accepting new connections and awaits any in-flight command tasks
+    /// (e.g. screenshots or direct-mapped memory dumps) before tearing down the VM.
+    func stopAndDrain() async {
+        stop()
+        while !inFlightTasks.isEmpty {
+            let pending = Array(inFlightTasks.values)
+            for task in pending {
+                await task.value
+            }
+        }
+    }
+
+    private func handleClientCommand(fd: Int32, line: String) {
+        let taskID = UUID()
+        let task = Task { @MainActor [weak self] in
+            defer { self?.inFlightTasks.removeValue(forKey: taskID) }
+            let response: Data
+            if let self, !self.isStopped {
+                response = await self.respond(to: line)
+            } else {
+                response = Self.reply(ok: false, error: "host control stopped")
+            }
+            Self.clientQueue.async {
+                Self.write(response, to: fd)
+                close(fd)
+            }
+        }
+        inFlightTasks[taskID] = task
     }
 
     // MARK: - Commands
@@ -236,17 +276,7 @@ class VPhoneHostAutomationServer {
                 return Self.reply(ok: true)
 
             case "screenshot":
-                let image = try await automationScreenshot()
-                let url = if let outputPath = json["path"] as? String {
-                    try screenRecorder.saveScreenshot(jpegData: image, to: URL(fileURLWithPath: outputPath))
-                } else {
-                    try screenRecorder.saveScreenshot(jpegData: image)
-                }
-                // Always include compact image for screenshot command, from the same capture
-                let compact = CGImageSourceCreateWithData(image as CFData, nil)
-                    .flatMap { CGImageSourceCreateImageAtIndex($0, 0, nil) }
-                    .flatMap(compactJPEG)
-                return Self.reply(ok: true, path: url.path, image: compact)
+                return try await screenshotReply(json)
 
             case "display.geometry":
                 var result: [String: Any] = [
@@ -366,6 +396,27 @@ class VPhoneHostAutomationServer {
                     try virtualMachine.setNetworkLink(up: link == "up")
                 }
                 return Self.reply(ok: true, result: virtualMachine.networkStatus)
+
+            case "balloon":
+                guard let virtualMachine else {
+                    return Self.reply(ok: false, error: "the VM is not running")
+                }
+                let targetMB = (json["target_mb"] as? NSNumber)?.intValue
+                let minMB = (json["min_mb"] as? NSNumber)?.intValue
+                let clearMin = (json["clear_min"] as? Bool) ?? false
+                let auto = json["auto"] as? Bool
+                let reclaimNow = (json["reclaim_now"] as? Bool) ?? false
+                if targetMB != nil || minMB != nil || clearMin || auto != nil || reclaimNow {
+                    let updated = try await virtualMachine.applyBalloonControl(
+                        targetMB: targetMB,
+                        minMB: minMB,
+                        clearMin: clearMin,
+                        auto: auto,
+                        reclaimNow: reclaimNow,
+                    )
+                    return Self.reply(ok: true, result: updated)
+                }
+                return Self.reply(ok: true, result: virtualMachine.balloonStatus)
 
             case "pause", "resume":
                 guard let virtualMachine else {
@@ -556,36 +607,374 @@ class VPhoneHostAutomationServer {
     }
 
     private func automationInputGeometry() async throws -> VPhoneDisplayViewport {
-        let view = windowedView
-        let panel = view?.recordingGraphicsDisplay?.sizeInPixels ?? CGSize(width: screenWidth, height: screenHeight)
-        guard panel.width > 0, panel.height > 0 else { throw HostControlError.inputGeometryUnavailable }
+        var guestOrientation: VPhoneDisplayOrientation?
         if let control, control.isConnected,
            let result = try? await control.rpcAfterQueuedInput("display.orientation"),
-           let degrees = (result["degrees"] as? NSNumber)?.intValue,
-           let orientation = VPhoneDisplayOrientation(degrees: degrees) {
-            return VPhoneDisplayViewport(panel: panel, active: panel, orientation: orientation)!
+           let degrees = (result["degrees"] as? NSNumber)?.intValue {
+            guestOrientation = VPhoneDisplayOrientation(degrees: degrees)
         }
         // A native VM view can still receive input while vphoned starts.
-        if let view { return VPhoneDisplayViewport(panel: panel, active: panel, orientation: view.displayedOrientation)! }
-        throw HostControlError.inputGeometryUnavailable
+        let view = windowedView
+        let panel = view?.displayPixelSize ?? virtualMachine?.displayPixelSize ?? CGSize(width: screenWidth, height: screenHeight)
+        guard let orientation = guestOrientation ?? view?.displayedOrientation,
+              let viewport = VPhoneDisplayViewport(
+                  panel: panel, active: view?.activePanelPixels ?? panel, orientation: orientation,
+              ) else { throw HostControlError.inputGeometryUnavailable }
+        return viewport
     }
 
-    private func automationScreenshot() async throws -> Data {
+    private struct DisplaySource: Equatable, Sendable {
+        let displayID: Int
+        let pointScale: Double
+        let displayType: Double
+        let uniqueID: String?
+        let nativeSize: String?
+        let nativeOrientation: String?
+        let currentOrientation: String?
+    }
+
+    private enum LosslessCaptureOutcome {
+        case captured(frame: CGImage, source: DisplaySource?)
+        case fallback
+    }
+
+    private struct JPEGScreenCapture {
+        let jpeg: Data
+        let frame: CGImage
+        let source: DisplaySource?
+    }
+
+    private var screenshotDisplay: VZGraphicsDisplay? {
+        windowedView?.recordingGraphicsDisplay ?? virtualMachine?.virtualMachine?.graphicsDevices.first?.displays.first
+    }
+
+    private var graphicsDisplays: [VZGraphicsDisplay] {
+        virtualMachine?.virtualMachine?.graphicsDevices.flatMap(\.displays) ?? []
+    }
+
+    private func screenshotReply(_ json: [String: Any]) async throws -> Data {
+        let shouldSave: Bool
+        if let rawSave = json["save"] {
+            guard let number = rawSave as? NSNumber, CFGetTypeID(number) == CFBooleanGetTypeID() else {
+                return Self.reply(ok: false, error: "screenshot save must be a boolean")
+            }
+            shouldSave = number.boolValue
+        } else {
+            shouldSave = true
+        }
+
+        let outputPath: String?
+        if let rawPath = json["path"] {
+            guard let path = rawPath as? String, !path.isEmpty else {
+                return Self.reply(ok: false, error: "screenshot path must be a non-empty string")
+            }
+            outputPath = path
+        } else {
+            outputPath = nil
+        }
+
+        let requestedFormat: String?
+        if let rawFormat = json["format"] {
+            guard let format = (rawFormat as? String)?.lowercased(),
+                  format == "png" || format == "jpeg" || format == "jpg"
+            else {
+                return Self.reply(ok: false, error: "screenshot format must be jpeg or png")
+            }
+            requestedFormat = format == "jpg" ? "jpeg" : format
+        } else {
+            requestedFormat = nil
+        }
+
+        if let outputPath, let requestedFormat {
+            let ext = URL(fileURLWithPath: outputPath).pathExtension.lowercased()
+            if (requestedFormat == "png" && (ext == "jpg" || ext == "jpeg"))
+                || (requestedFormat == "jpeg" && ext == "png") {
+                return Self.reply(ok: false, error: "screenshot path extension conflicts with format")
+            }
+        }
+
+        let pathIsPNG = outputPath.map { URL(fileURLWithPath: $0).pathExtension.lowercased() == "png" } ?? false
+        let wantsPNG = requestedFormat == "png" || (requestedFormat == nil && pathIsPNG)
+        _ = try connectedControl()
+
+        if shouldSave, wantsPNG {
+            switch try await losslessScreenshot() {
+            case let .captured(frame, source):
+                let url = if let outputPath {
+                    try screenRecorder.saveScreenshot(image: frame, to: URL(fileURLWithPath: outputPath))
+                } else {
+                    try screenRecorder.saveScreenshot(image: frame)
+                }
+                let result: [String: Any] = [
+                    "lossless": true,
+                    "screen": screenDescriptor(width: frame.width, height: frame.height, source: source),
+                ]
+                return Self.reply(ok: true, path: url.path, image: compactJPEG(frame), result: result)
+            case .fallback:
+                break
+            }
+        }
+
+        let capture = try await automationScreenshotCapture()
+        let url: URL? = if !shouldSave {
+            nil
+        } else if wantsPNG {
+            if let outputPath {
+                try screenRecorder.saveScreenshot(image: capture.frame, to: URL(fileURLWithPath: outputPath))
+            } else {
+                try screenRecorder.saveScreenshot(image: capture.frame)
+            }
+        } else if let outputPath {
+            try screenRecorder.saveScreenshot(jpegData: capture.jpeg, to: URL(fileURLWithPath: outputPath))
+        } else {
+            try screenRecorder.saveScreenshot(jpegData: capture.jpeg)
+        }
+        let result: [String: Any] = [
+            "screen": screenDescriptor(width: capture.frame.width, height: capture.frame.height, source: capture.source),
+        ]
+        return Self.reply(ok: true, path: url?.path, image: compactJPEG(capture.frame), result: result)
+    }
+
+    /// `scale` is the host compact JPEG preview downsampling factor (`width / scale`).
+    /// `point_scale` is reported separately only when guest display identity is verified.
+    private func screenDescriptor(width: Int, height: Int, source: DisplaySource?) -> [String: Any] {
+        var screen: [String: Any] = [
+            "width": width,
+            "height": height,
+            "scale": Self.compactScale,
+        ]
+        if let source {
+            screen["display_id"] = source.displayID
+            if let exact = Int(exactly: source.pointScale) {
+                screen["point_scale"] = exact
+            } else {
+                screen["point_scale"] = source.pointScale
+            }
+        }
+        return screen
+    }
+
+    /// Cross-check FrontBoard's default-main metrics against CoreAnimation's
+    /// display inventory so the screenshot can carry a verified `display_id`.
+    private func standardDisplaySource(
+        panel: CGSize,
+        displayed: CGSize,
+        requirePortraitMode: Bool,
+    ) async -> DisplaySource? {
+        func number(_ value: Any?) -> Double? {
+            guard let n = value as? NSNumber, CFGetTypeID(n) != CFBooleanGetTypeID(), n.doubleValue.isFinite
+            else { return nil }
+            return n.doubleValue
+        }
+        func boolean(_ value: Any?) -> Bool? {
+            guard let flag = value as? NSNumber, CFGetTypeID(flag) == CFBooleanGetTypeID() else { return nil }
+            return flag.boolValue
+        }
+        func displayID(_ value: Any?) -> UInt32? {
+            guard let n = number(value), let id = UInt32(exactly: n), id > 0 else { return nil }
+            return id
+        }
+        func matchesRect(_ value: Any?, expected: CGSize, scale: Double) -> Bool {
+            guard let rect = value as? [String: Any], number(rect["x"]) == 0, number(rect["y"]) == 0,
+                  let w = number(rect["width"]), let h = number(rect["height"]) else { return false }
+            return w * scale == expected.width && h * scale == expected.height
+        }
+        func optionalString(_ dict: [String: Any], _ key: String) -> (valid: Bool, value: String?) {
+            guard let raw = dict[key] else { return (true, nil) }
+            guard let text = raw as? String else { return (false, nil) }
+            return (true, text)
+        }
+
+        guard let control, control.isConnected,
+              let metrics = try? await control.rpcAfterQueuedInput("display.metrics"),
+              boolean(metrics["available"]) == true,
+              metrics["source"] as? String == "frontboard_default_main",
+              let id = displayID(metrics["display_id"]),
+              let scale = number(metrics["point_scale"]), scale > 0,
+              matchesRect(metrics["reference_bounds"], expected: panel, scale: scale),
+              matchesRect(metrics["bounds"], expected: displayed, scale: scale),
+              let modes = try? await control.rpcAfterQueuedInput("display.modes"),
+              boolean(modes["available"]) == true,
+              let displays = modes["displays"] as? [[String: Any]], !displays.isEmpty, displays.count < 16
+        else { return nil }
+
+        var seen = Set<UInt32>()
+        var selected: [String: Any]?
+        var selectedType: Double = 0
+        for display in displays {
+            guard let candidate = displayID(display["displayId"]), seen.insert(candidate).inserted,
+                  let type = number(display["displayType"]), let bounds = displayModeBounds(display["bounds"])
+            else { return nil }
+            // Only an explicitly empty wireless output is known to be dormant.
+            if type == 2 && bounds == .zero { continue }
+            guard selected == nil, candidate == id, type == 0,
+                  bounds == CGRect(origin: .zero, size: panel), number(display["pointScale"]) == scale,
+                  boolean(display["isExternal"]) == false,
+                  boolean(display["isCloning"]) == false, boolean(display["isCloned"]) == false
+            else { return nil }
+            if requirePortraitMode {
+                guard display["currentOrientation"] as? String == "rot0" else { return nil }
+            } else if let orientation = display["currentOrientation"] {
+                guard let text = orientation as? String,
+                      ["rot0", "rot90", "rot180", "rot270"].contains(text)
+                else { return nil }
+            }
+            selected = display
+            selectedType = type
+        }
+        guard let selected else { return nil }
+        // The transport reports current mode dimensions when the display supplies
+        // them. Compare these to the captured panel independently of refresh rate.
+        let mode = selected["current_mode"] as? [String: Any]
+        if let mode, mode["width"] != nil || mode["height"] != nil {
+            guard number(mode["width"]) == panel.width, number(mode["height"]) == panel.height else { return nil }
+        }
+        let uniqueID = optionalString(selected, "uniqueId")
+        let nativeSize = optionalString(selected, "nativeSize")
+        let nativeOrientation = optionalString(selected, "nativeOrientation")
+        let currentOrientation = optionalString(selected, "currentOrientation")
+        guard uniqueID.valid, nativeSize.valid, nativeOrientation.valid, currentOrientation.valid else { return nil }
+        return DisplaySource(
+            displayID: Int(id),
+            pointScale: scale,
+            displayType: selectedType,
+            uniqueID: uniqueID.value,
+            nativeSize: nativeSize.value,
+            nativeOrientation: nativeOrientation.value,
+            currentOrientation: currentOrientation.value,
+        )
+    }
+
+    /// `display.modes` serializes `CGRect` through `NSValue.description`. Foundation's
+    /// permissive rect parser maps malformed strings to zero, which is ambiguous here.
+    private func displayModeBounds(_ value: Any?) -> CGRect? {
+        guard let text = value as? String else { return nil }
+        let scanner = Scanner(string: text)
+        scanner.locale = Locale(identifier: "en_US_POSIX")
+        _ = scanner.scanString("NSRect:") ?? scanner.scanString("CGRect:")
+        guard scanner.scanString("{") != nil, scanner.scanString("{") != nil,
+              let x = scanner.scanDouble(), scanner.scanString(",") != nil, let y = scanner.scanDouble(),
+              scanner.scanString("}") != nil, scanner.scanString(",") != nil, scanner.scanString("{") != nil,
+              let w = scanner.scanDouble(), scanner.scanString(",") != nil, let h = scanner.scanDouble(),
+              scanner.scanString("}") != nil, scanner.scanString("}") != nil, scanner.isAtEnd,
+              x.isFinite, y.isFinite, w.isFinite, h.isFinite, w >= 0, h >= 0
+        else { return nil }
+        return CGRect(x: x, y: y, width: w, height: h)
+    }
+
+    /// Only an upright, full-panel display frame qualifies for the lossless reply.
+    /// Rejects the request if the display, orientation, or verified guest identity
+    /// changes while the frame is being captured.
+    private func losslessScreenshot() async throws -> LosslessCaptureOutcome {
         let before = try await automationInputGeometry()
-        let jpeg = try await connectedControl().screenshotJPEG()
+        guard before.active == before.panel, before.orientation == .portrait else { return .fallback }
+        if let hv = virtualMachine?.hypervisorBackend {
+            let (w, h) = hv.displaySize
+            guard CGSize(width: w, height: h) == before.panel else { return .fallback }
+            let sourceBefore = await standardDisplaySource(panel: before.panel, displayed: before.panel, requirePortraitMode: true)
+            let frame = hv.captureDisplayCGImage()
+            let verifiedSource: DisplaySource?
+            if let sourceBefore {
+                guard let sourceAfter = await standardDisplaySource(
+                    panel: before.panel,
+                    displayed: before.panel,
+                    requirePortraitMode: true,
+                ), sourceBefore == sourceAfter else {
+                    throw HostControlError.inputGeometryUnavailable
+                }
+                verifiedSource = sourceAfter
+            } else {
+                verifiedSource = nil
+            }
+            let after = try await automationInputGeometry()
+            guard before == after else {
+                throw HostControlError.inputGeometryUnavailable
+            }
+            guard let frame else { return .fallback }
+            guard frame.width == Int(before.panel.width), frame.height == Int(before.panel.height) else {
+                throw HostControlError.inputGeometryUnavailable
+            }
+            return .captured(frame: frame, source: verifiedSource)
+        }
+        guard let display = screenshotDisplay else { return .fallback }
+        func soleDisplay() -> Bool {
+            let displays = graphicsDisplays
+            return displays.count == 1 && displays.first === display && display === screenshotDisplay
+                && display.sizeInPixels == before.panel
+        }
+        guard soleDisplay() else { return .fallback }
+        let sourceBefore = await standardDisplaySource(panel: before.panel, displayed: before.panel, requirePortraitMode: true)
+        guard soleDisplay() else { throw HostControlError.inputGeometryUnavailable }
+        let frame = await VPhoneGraphicsDisplayCapture.capture(display)
+        let verifiedSource: DisplaySource?
+        if let sourceBefore {
+            guard let sourceAfter = await standardDisplaySource(
+                panel: before.panel,
+                displayed: before.panel,
+                requirePortraitMode: true,
+            ), sourceBefore == sourceAfter else {
+                throw HostControlError.inputGeometryUnavailable
+            }
+            verifiedSource = sourceAfter
+        } else {
+            verifiedSource = nil
+        }
         let after = try await automationInputGeometry()
-        guard before == after else { throw HostControlError.inputGeometryUnavailable }
-        guard before.active != before.panel else { return jpeg }
-        guard let source = CGImageSourceCreateWithData(jpeg as CFData, nil),
-              let full = CGImageSourceCreateImageAtIndex(source, 0, nil) else {
+        guard before == after, soleDisplay() else {
             throw HostControlError.inputGeometryUnavailable
         }
-        let expected = before.orientation.displayedSize(panel: before.panel)
-        guard full.width == Int(expected.width), full.height == Int(expected.height),
-              let cropped = full.cropping(to: before.screenshotCrop),
-              let result = NSBitmapImageRep(cgImage: cropped).representation(using: .jpeg, properties: [.compressionFactor: 1])
+        guard let frame else { return .fallback }
+        guard frame.width == Int(before.panel.width), frame.height == Int(before.panel.height) else {
+            throw HostControlError.inputGeometryUnavailable
+        }
+        return .captured(frame: frame, source: verifiedSource)
+    }
+
+    private func automationScreenshotCapture() async throws -> JPEGScreenCapture {
+        let display = screenshotDisplay
+        let before = try await automationInputGeometry()
+        let sourceBefore = before.active == before.panel
+            ? await standardDisplaySource(
+                panel: before.panel,
+                displayed: before.screenshotSize,
+                requirePortraitMode: false,
+            )
+            : nil
+        let jpeg = try await connectedControl().screenshotJPEG()
+        let verifiedSource: DisplaySource?
+        if let sourceBefore {
+            guard let sourceAfter = await standardDisplaySource(
+                panel: before.panel,
+                displayed: before.screenshotSize,
+                requirePortraitMode: false,
+            ), sourceBefore == sourceAfter else {
+                throw HostControlError.inputGeometryUnavailable
+            }
+            verifiedSource = sourceAfter
+        } else {
+            verifiedSource = nil
+        }
+        let after = try await automationInputGeometry()
+        guard before == after, display === screenshotDisplay else {
+            throw HostControlError.inputGeometryUnavailable
+        }
+        guard let imageSource = CGImageSourceCreateWithData(jpeg as CFData, nil),
+              let full = CGImageSourceCreateImageAtIndex(imageSource, 0, nil)
         else { throw HostControlError.inputGeometryUnavailable }
-        return result
+        let expected = before.orientation.displayedSize(panel: before.panel)
+        guard full.width == Int(expected.width), full.height == Int(expected.height) else {
+            throw HostControlError.inputGeometryUnavailable
+        }
+        guard before.active != before.panel else {
+            return JPEGScreenCapture(jpeg: jpeg, frame: full, source: verifiedSource)
+        }
+        guard let cropped = full.cropping(to: before.screenshotCrop),
+              let croppedJPEG = NSBitmapImageRep(cgImage: cropped).representation(
+                  using: .jpeg,
+                  properties: [.compressionFactor: 1],
+              )
+        else { throw HostControlError.inputGeometryUnavailable }
+        return JPEGScreenCapture(jpeg: croppedJPEG, frame: cropped, source: nil)
     }
 
     /// Fixed-panel pixels to the 0...1 range `input.touch` takes.
@@ -702,11 +1091,14 @@ class VPhoneHostAutomationServer {
             return
         }
         Task { @MainActor in
-            let response = await controller?.respond(to: line)
-                ?? reply(ok: false, error: "host control stopped")
-            clientQueue.async {
-                write(response, to: fd)
-                close(fd)
+            if let controller {
+                controller.handleClientCommand(fd: fd, line: line)
+            } else {
+                let response = reply(ok: false, error: "host control stopped")
+                clientQueue.async {
+                    write(response, to: fd)
+                    close(fd)
+                }
             }
         }
     }

@@ -18,6 +18,44 @@ import VPhonePatchKit
 
 @Suite("Bundled patch set catalogue")
 struct FirmwarePatchSetCatalogTests {
+    @Test func `iOS 27 point 3 hybrid-kernel display and WirelessPerception patches apply only on cloudOS 26`() throws {
+        let cases: [(ios: String, cloudOS: String, expected: Bool)] = [
+            ("27.3", "26.4", true),
+            ("27.3", "27.2", false),
+            ("27.2", "26.4", false),
+            ("27.0.1", "26.4", false),
+        ]
+        for c in cases {
+            let plan = try VPhonePatchPlan.resolve(
+                preset: FirmwarePatchSetCatalog.standardPreset,
+                patchSets: FirmwarePatchSetCatalog.bundled,
+                iOSBase: VPhoneVersion(c.ios), cloudOS: VPhoneVersion(c.cloudOS),
+            )
+            #expect(
+                plan.isEnabled("dyld-boot-iomfb_swapend") == c.expected,
+                "swapend for iOS \(c.ios) on cloudOS \(c.cloudOS)",
+            )
+            #expect(
+                plan.isEnabled(FirmwareGuestSystemPatchSet.backboardWirelessPerception) == c.expected,
+                "wirelessperception for iOS \(c.ios) on cloudOS \(c.cloudOS)",
+            )
+        }
+        for preset in [
+            FirmwarePatchSetCatalog.tvOSPreset,
+            FirmwarePatchSetCatalog.tvOS4KPreset,
+            FirmwarePatchSetCatalog.homeViewPreset,
+            FirmwarePatchSetCatalog.homePodMiniPreset,
+            FirmwarePatchSetCatalog.visionOSPreset,
+        ] {
+            let plan = try VPhonePatchPlan.resolve(
+                preset: preset,
+                patchSets: FirmwarePatchSetCatalog.bundled,
+                iOSBase: VPhoneVersion("27.3"), cloudOS: VPhoneVersion("26.4"),
+            )
+            #expect(!plan.isEnabled(FirmwareGuestSystemPatchSet.backboardWirelessPerception), "\(preset.identifier)")
+        }
+    }
+
     @Test func `Legacy startup compatibility is opt in and scoped to iOS 16`() throws {
         for id in [FirmwareGuestSystemPatchSet.ios16KeybaglessUI, FirmwareGuestSystemPatchSet.ios16Touchscreen, FirmwareGuestSystemPatchSet.ios16EphemeralStorage, FirmwareGuestSystemPatchSet.ios16Framebuffer, FirmwareGuestSystemPatchSet.ios16Surface, FirmwareGuestSystemPatchSet.ios16MachPorts, FirmwareGuestSystemPatchSet.ios16PortsLookup, FirmwareGuestSystemPatchSet.ios16Desktop, FirmwareGuestSystemPatchSet.ios16Keybag, FirmwareGuestSystemPatchSet.ios16Migration] {
             for version in ["16.6.1", "17.7", "18.6.2", "26.1", "27.1"] {
@@ -417,6 +455,45 @@ struct FirmwarePatchSetCatalogTests {
     }
 
     @Test
+    func `minimal gates arm64e.x1 guests on native-X1 silicon and subtype-12 kernel admission`() throws {
+        let minimal27 = try VPhonePatchPlan.resolve(
+            preset: FirmwarePatchSetCatalog.minimalPreset,
+            patchSets: FirmwarePatchSetCatalog.bundled,
+            iOSBase: VPhoneVersion("27.2"),
+            cloudOS: VPhoneVersion("27.2"),
+        )
+        #expect(minimal27.isEnabled("kernel-boot-arm64e_x1"))
+        #expect(minimal27.isEnabled("devicetree-cfw-ipad_artwork"))
+        #expect(FirmwareRestoreImagePatchSet.hostRefusal(
+            plan: minimal27, device: .iPhone19_4, hostSupportsNativeX1: true,
+        ) == nil)
+        let nonX1Refusal = try #require(FirmwareRestoreImagePatchSet.hostRefusal(
+            plan: minimal27, device: .iPhone19_4, hostSupportsNativeX1: false,
+        ))
+        #expect(nonX1Refusal.contains("FEAT_PAuth_LR"))
+        #expect(FirmwareRestoreImagePatchSet.hostRefusal(
+            plan: minimal27, device: .iPhone17_3, hostSupportsNativeX1: false,
+        ) == nil)
+
+        let blockedX1 = try VPhonePatchPlan.resolve(
+            preset: FirmwarePatchSetCatalog.minimalPreset,
+            patchSets: FirmwarePatchSetCatalog.bundled,
+            iOSBase: VPhoneVersion("27.2"),
+            cloudOS: VPhoneVersion("27.2"),
+            blocked: ["kernel-boot-arm64e_x1"],
+        )
+        let blockedRefusal = try #require(FirmwareRestoreImagePatchSet.hostRefusal(
+            plan: blockedX1, device: .iPhone19_4, hostSupportsNativeX1: true,
+        ))
+        #expect(blockedRefusal.contains("EBADARCH"))
+
+        let duo26Refusal = try #require(FirmwareRestoreImagePatchSet.cloudOSRefusal(
+            plan: minimal27, family: .iPhone, iOSBase: VPhoneVersion("27.2"), cloudOS: VPhoneVersion("26.4"), device: .iPhone19_4,
+        ))
+        #expect(!duo26Refusal.contains("needs no patch"))
+    }
+
+    @Test
     func `The presets naming the restore image set include the audio payload`() throws {
         func enabled(_ preset: VPhonePatchPreset) throws -> Set<String> {
             try VPhonePatchPlan.resolve(
@@ -536,7 +613,7 @@ struct FirmwarePatchSetCatalogTests {
 
     @Test
     func `Extended adds the applicable manual patches except device-specific repairs`() throws {
-        for base in ["18.6.2", "26.4", "27.0", "27.1", "27.2"] {
+        for base in ["18.6.2", "26.4", "27.0", "27.1", "27.2", "27.3"] {
             let version = VPhoneVersion(base)
             let cloud = VPhoneVersion("26.4")
             let standard = try VPhonePatchPlan.resolve(
@@ -555,6 +632,11 @@ struct FirmwarePatchSetCatalogTests {
                 FirmwarePatchSetCatalog.manualOnlyPatches.contains($0.identifier)
                     && $0.identifier != FirmwareGuestSystemPatchSet.homeViewProfileLookup
                     && $0.identifier != FirmwareGuestSystemPatchSet.homeViewDisplayLookups
+                    && $0.identifier != FirmwareGuestDisplayPatchSet.homeViewSwapEnd
+                    && $0.identifier != FirmwareGuestSystemPatchSet.homeViewCampoDisplay
+                    && $0.identifier != FirmwareGuestSystemPatchSet.homeViewNetwork
+                    && $0.identifier != FirmwareGuestSystemPatchSet.homeViewWidgetFallback
+                    && $0.identifier != FirmwareGuestSystemPatchSet.homeViewHomeGesture
                     && $0.identifier != FirmwareGuestSystemPatchSet.homeViewSetupBypass
                     && $0.identifier != FirmwareGuestSystemPatchSet.homeViewEnvironmentService
                     && $0.identifier != FirmwareGuestSystemPatchSet.visionOSNonfatalServices
@@ -913,6 +995,44 @@ struct FirmwarePatchSetCatalogTests {
                 iOSBase: VPhoneVersion("27.0"), cloudOS: VPhoneVersion("26.4"),
             )
             #expect(!plan.isEnabled(patch))
+        }
+    }
+
+    @Test
+    func `Standard enables VirtIO memory balloon on every base while tvOS and visionOS stay off`() throws {
+        let patch = FirmwarePatchSetCatalog.virtioBalloonPatch
+        #expect(!FirmwarePatchSetCatalog.manualOnlyPatches.contains(patch))
+        for base in ["18.6.2", "26.4", "26.6.2", "27.0.1", "27.2"] {
+            for cloud in ["26.1", "26.4", "27.2"] {
+                let plan = try VPhonePatchPlan.resolve(
+                    preset: FirmwarePatchSetCatalog.standardPreset,
+                    patchSets: FirmwarePatchSetCatalog.bundled,
+                    iOSBase: VPhoneVersion(base), cloudOS: VPhoneVersion(cloud),
+                )
+                #expect(plan.isEnabled(patch), "\(patch) on \(base)/\(cloud)")
+            }
+        }
+        let blocked = try VPhonePatchPlan.resolve(
+            preset: FirmwarePatchSetCatalog.standardPreset,
+            patchSets: FirmwarePatchSetCatalog.bundled,
+            iOSBase: VPhoneVersion("27.0.1"), cloudOS: VPhoneVersion("26.4"),
+            blocked: [patch],
+        )
+        #expect(!blocked.isEnabled(patch))
+        for preset in [
+            FirmwarePatchSetCatalog.tvOSPreset,
+            FirmwarePatchSetCatalog.tvOS4KPreset,
+            FirmwarePatchSetCatalog.homeViewPreset,
+            FirmwarePatchSetCatalog.homePodMiniPreset,
+            FirmwarePatchSetCatalog.visionOSPreset,
+            FirmwarePatchSetCatalog.minimalPreset,
+            FirmwarePatchSetCatalog.watchOSPreset,
+        ] {
+            let plan = try VPhonePatchPlan.resolve(
+                preset: preset, patchSets: FirmwarePatchSetCatalog.bundled,
+                iOSBase: VPhoneVersion("27.0.1"), cloudOS: VPhoneVersion("26.4"),
+            )
+            #expect(!plan.isEnabled(patch), "\(preset.identifier)")
         }
     }
 

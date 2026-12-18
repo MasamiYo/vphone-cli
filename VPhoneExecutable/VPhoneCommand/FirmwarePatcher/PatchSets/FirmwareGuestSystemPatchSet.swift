@@ -21,6 +21,8 @@ public enum FirmwareGuestSystemPatchSet {
 
     public static let installCoordinationPersona = "system-installcoordination_proxy-cfw-persona_lookup"
     public static let installCoordinationPersonaMarker = "/usr/lib/vphone-installcoordination-persona-lookup"
+    public static let backboardWirelessPerception = "system-backboardd-boot-wirelessperception_lookup"
+    public static let backboardWirelessPerceptionMarker = "/usr/lib/vphone-backboardd-wirelessperception-lookup"
     public static let homePodInstallPersonaLibrary = "/usr/lib/libvphoneinstallpersona.dylib"
     public static let homePodAdHocInstall = "system-installd-exp-homepod_adhoc"
     public static let homePodMISFixLibrary = "/usr/lib/libvphonehomepodmisfix.dylib"
@@ -69,6 +71,8 @@ public enum FirmwareGuestSystemPatchSet {
     public static let attitude = "system-apps-cfw-attitude"
     public static let followUpGroups = "system-preferences-cfw-followup_groups"
     public static let signInSheets = "system-apps-cfw-signin_sheets"
+    public static let videoDecoderFlow = "system-videocodecd-cfw-pv_decoder_flow"
+    public static let videoDecoderFlowMarker = "/usr/lib/vphone-video-decoder"
     public static let arm64eX1DyldBootstrap = "system-dyld-boot-arm64e_x1_bootstrap"
     public static let arm64eX1CacheBootstrap = "dyld-boot-arm64e_x1_bootstrap"
     public static let arm64eX1CacheRemaining = "dyld-cfw-arm64e_x1_cache"
@@ -163,6 +167,22 @@ public enum FirmwareGuestSystemPatchSet {
     /// accidentally keep using the non-strict bootstrap conversion path.
     public static let arm64eX1OptionalImages = arm64eX1DebugImages + arm64eX1AccessibilityImages
 
+    /// Userspace ARM64E_X1 static lowering patches. On a host that executes
+    /// FEAT_PAuth_LR and FEAT_CPA natively (matching `vp_probe_native_x1` in
+    /// `VPhoneX1Exception.c`), PID 1 installs no runtime X1 trap handler and
+    /// standalone binaries run natively, so lowering shared-cache or bootstrap
+    /// images would mix SP-only and SP+PC PAC frames in one process.
+    public static let arm64eX1UserspaceLoweringPatches: Set<String> = Set([
+        arm64eX1DyldBootstrap,
+        arm64eX1CacheBootstrap,
+        arm64eX1CacheRemaining,
+        arm64eX1LaunchdBootstrap,
+        arm64eX1FsckBootstrap,
+        arm64eX1MountBootstrap,
+        arm64eX1CIBarcode,
+        arm64eX1HomePopAccessibility,
+    ] + arm64eX1OptionalImages.map(\.identifier))
+
     public static let paravirtGPUIndexOffset = "system-paravirt_gpu-cfw-heap_index_offset"
     public static let paravirtGPUPrimitiveRestart = "system-paravirt_gpu-cfw-primitive_restart"
     public static let paravirtGPUCompilerCache = "system-paravirt_gpu-cfw-compiler_cache"
@@ -174,6 +194,12 @@ public enum FirmwareGuestSystemPatchSet {
     public static let jetsamDisableAllowed = "system-jetsamproperties-cfw-disable_allowed"
     public static let homeViewProfileLookup = "system-userprofilesd-exp-keybag_lookup"
     public static let homeViewDisplayLookups = "system-breadboard-exp-mach_lookup"
+    public static let homeViewCampoDisplay = "system-campo-exp-homeview_display"
+    public static let homeViewNetwork = "system-breadboard-exp-wired_network"
+    public static let homeViewWidgetFallback = "system-breadboard-exp-widget_fallback"
+    public static let homeViewHomeGesture = "system-breadboard-exp-home_gesture"
+    public static let homeViewLibrary = "/usr/lib/vphome"
+    public static let homeViewPolicy = "/usr/share/vphone/HomeView.plist"
     public static let homeViewSetupBypass = "system-homeview-exp-setup_bypass"
     public static let homeViewEnvironmentService = "dyld-exp-homeview_environment_service"
     public static let homeViewSetupPath = "/usr/share/vphone/HomeViewSetup.plist"
@@ -226,6 +252,9 @@ public enum FirmwareGuestSystemPatchSet {
     ]
 
     private static let ios27 = VPhonePatchApplicability(iOSBase: .major(27))
+    private static let homeViewServices = VPhonePatchApplicability(
+        iOSBase: .oneOf([.release(major: 27, minor: 2), .release(major: 27, minor: 3)]),
+    )
     private static let visionOSDisplayServices = VPhonePatchApplicability(
         iOSBase: .oneOf([.release(major: 26, minor: 4), .release(major: 27, minor: 2)]),
         cloudOS: .oneOf([.release(major: 26, minor: 4), .release(major: 27, minor: 2)]),
@@ -353,7 +382,7 @@ public enum FirmwareGuestSystemPatchSet {
             VPhonePatchDeclaration(
                 identifier: bluetoothHCITransport,
                 title: "Bluetooth raw-HCI transport",
-                summary: "Makes bluetoothd's virtual-machine branch construct chipset 0, so its virtual transports carry raw HCI to the host through the guest shim, over a UNIX socket in the guest that vphoned relays to the host. Selected only by an explicit allow, iPhone guests only, and cannot be combined with the Bonjour virtual-controller patch. Reversible from the bluetoothd backup and off by default.",
+                summary: "Makes bluetoothd use chipset 0 and carry raw HCI through the guest shim and vphoned to the host. At runtime the host synchronizes both Preboot Bluetooth address properties with the selected controller. A changed address takes effect on restart. Turning off hardware Bluetooth restores the VM address on the next synchronization. Requires explicit selection on an iPhone guest and excludes the Bonjour virtual controller.",
                 target: .guestExecutable(path: bluetoothHCITransportPath),
                 applicability: VPhonePatchApplicability(iOSBase: .atLeast(major: 26, minor: 0)),
             ),
@@ -452,14 +481,42 @@ public enum FirmwareGuestSystemPatchSet {
                 title: "HomeView guest profile keybag access",
                 summary: "Adds only the native Keybag/UserManager Mach service lookup to userprofilesd's temporary sandbox so its guest-profile request can reach the service on the older research kernel. Preserves authorization checks and original entitlements; reversible from backup.",
                 target: .guestExecutable(path: "/System/Library/PrivateFrameworks/UserProfilesDaemon.framework/Support/userprofilesd"),
-                applicability: VPhonePatchApplicability(iOSBase: .release(major: 27, minor: 2)),
+                applicability: homeViewServices,
             ),
             VPhonePatchDeclaration(
                 identifier: homeViewDisplayLookups,
                 title: "HomeView shell display access",
-                summary: "Adds backboard/frontboard and Metal compiler Mach service lookups to BreadBoard's temporary sandbox for the older research kernel. Preserves its existing entitlements and keeps an executable backup for deselection.",
+                summary: "Adds backboard/frontboard and Metal compiler lookups to BreadBoard, plus IconServices on 27.3. Preserves its existing entitlements and keeps an executable backup for deselection.",
                 target: .guestExecutable(path: "/System/Library/CoreServices/BreadBoard.app/BreadBoard"),
-                applicability: VPhonePatchApplicability(iOSBase: .release(major: 27, minor: 2)),
+                applicability: homeViewServices,
+            ),
+            VPhonePatchDeclaration(
+                identifier: homeViewNetwork,
+                title: "HomeView wired connectivity",
+                summary: "Lets BreadBoard observe the VM's network path when there is no Wi-Fi radio. The indicator follows connection changes.",
+                target: .guestExecutable(path: "/System/Library/CoreServices/BreadBoard.app/BreadBoard"),
+                applicability: VPhonePatchApplicability(iOSBase: FirmwareGuestDisplayPatchSet.homeView273, cloudOS: .release(major: 26, minor: 4)),
+            ),
+            VPhonePatchDeclaration(
+                identifier: homeViewWidgetFallback,
+                title: "HomeView widget fallback",
+                summary: "Uses the single-widget layout and a local Calendar Month tile on the guest app grid.",
+                target: .guestExecutable(path: "/System/Library/CoreServices/BreadBoard.app/BreadBoard"),
+                applicability: VPhonePatchApplicability(iOSBase: FirmwareGuestDisplayPatchSet.homeView273, cloudOS: .release(major: 26, minor: 4)),
+            ),
+            VPhonePatchDeclaration(
+                identifier: homeViewHomeGesture,
+                title: "HomeView app dismissal",
+                summary: "Routes bottom-edge swipes to HomeView’s app dismissal gesture while an app is in the foreground.",
+                target: .guestExecutable(path: "/System/Library/CoreServices/BreadBoard.app/BreadBoard"),
+                applicability: VPhonePatchApplicability(iOSBase: FirmwareGuestDisplayPatchSet.homeView273, cloudOS: .release(major: 26, minor: 4)),
+            ),
+            VPhonePatchDeclaration(
+                identifier: homeViewCampoDisplay,
+                title: "HomeView Siri display access",
+                summary: "Lets the Siri AI app initialize its display using Campo’s backboard and frontboard services on HomeView 27.3.",
+                target: .guestExecutable(path: "/Applications/Siri AI.app/Siri AI"),
+                applicability: VPhonePatchApplicability(iOSBase: FirmwareGuestDisplayPatchSet.homeView273, cloudOS: .release(major: 26, minor: 4)),
             ),
             VPhonePatchDeclaration(
                 identifier: homeViewSetupBypass,
@@ -883,6 +940,14 @@ public enum FirmwareGuestSystemPatchSet {
                 applicability: ios27,
             ),
             VPhonePatchDeclaration(
+                identifier: backboardWirelessPerception,
+                title: "Backboard WirelessPerception lookup",
+                summary: "Allows backboardd to look up com.apple.wirelessperception.session through launchd on an iOS 27.3+ userland over a cloudOS 26.x kernel.",
+                target: .guestFile(path: backboardWirelessPerceptionMarker),
+                applicability: VPhonePatchApplicability(iOSBase: .atLeast(major: 27, minor: 3), cloudOS: .major(26)),
+                bootEssential: true,
+            ),
+            VPhonePatchDeclaration(
                 identifier: metalCacheReuse,
                 title: "Keep Metal shader caches",
                 summary: """
@@ -1085,6 +1150,13 @@ public enum FirmwareGuestSystemPatchSet {
                 target: .guestFile(path: "/usr/lib/libsigninfix.dylib"),
             ),
 
+            VPhonePatchDeclaration(
+                identifier: videoDecoderFlow,
+                title: "PV video decoder flow",
+                summary: "Keeps pixel-buffer requests moving during frame-output backpressure in videocodecd, protects decoder lifetime, and excludes output callbacks from decode-reply timeouts. Enabled by standard; skips unsupported cache layouts. Requires an arm64e iOS/iPadOS cache and UUID-checked metadata. Removing the library and metadata restores native behavior at the next daemon launch.",
+                target: .guestFile(path: "/usr/lib/libvphonevideodecode.dylib"),
+            ),
+
             // MARK: Motion
 
             VPhonePatchDeclaration(
@@ -1157,7 +1229,7 @@ public enum FirmwareGuestSystemPatchSet {
             VPhonePatchDeclaration(
                 identifier: attitude,
                 title: "Device attitude simulation",
-                summary: "Installs libvphoneattitude.dylib, loaded by SystemHook into apps outside system UI services such as SpringBoard. Supplies a stationary Core Motion pose configured through vphoned, with polling and callback updates in the arbitrary vertical reference frame. Disabling simulation restores native motion; removing the library reverts the hook on app relaunch.",
+                summary: "Installs libvphoneattitude.dylib, loaded by SystemHook into apps outside system UI services such as SpringBoard. Supplies a stationary Core Motion pose configured through vphoned, with polling and callback updates in all four attitude reference frames. Disabling simulation restores native motion; removing the library reverts the hook on app relaunch.",
                 target: .guestFile(path: "/usr/lib/libvphoneattitude.dylib"),
                 applicability: VPhonePatchApplicability(iOSBase: .atLeast(major: 18, minor: 0)),
             ),

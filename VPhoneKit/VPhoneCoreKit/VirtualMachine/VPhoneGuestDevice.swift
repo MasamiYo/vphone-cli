@@ -15,7 +15,7 @@ import Foundation
 /// keeps in the restore tree. What a device tree does not say — the panel's
 /// size and density — is recorded here.
 public struct VPhoneGuestDevice: Sendable, Equatable {
-    public enum Family: String, Codable, Sendable {
+    public enum Family: String, Codable, CaseIterable, Sendable {
         case iPhone
         case iPad
         case appleTV
@@ -40,6 +40,16 @@ public struct VPhoneGuestDevice: Sendable, Equatable {
         /// filesystem layout. Their user interfaces and device idioms differ.
         public var usesTVOS: Bool {
             self == .appleTV || self == .homePod || self == .homeView
+        }
+
+        /// Whether this guest OS family attaches the VirtIO memory balloon.
+        /// Only iOS and iPadOS attach the balloon; tvOS, HomePod, HomeView,
+        /// watchOS, and visionOS exclude it identically on PV=3 and Hypervisor.
+        public var supportsVirtioMemoryBalloon: Bool {
+            switch self {
+            case .iPhone, .iPad: true
+            case .appleTV, .homePod, .homeView, .watch, .vision: false
+            }
         }
     }
 
@@ -73,6 +83,10 @@ public struct VPhoneGuestDevice: Sendable, Equatable {
 
     public var usesTVOS: Bool {
         family.usesTVOS
+    }
+
+    public var supportsVirtioMemoryBalloon: Bool {
+        family.supportsVirtioMemoryBalloon
     }
 
     /// Accessory restore assets keep their cache directly on System. They do
@@ -253,7 +267,7 @@ public struct VPhoneGuestDevice: Sendable, Equatable {
         screen: .init(width: 3840, height: 2160, pixelsPerInch: 144, scale: 2.0),
     )
 
-    /// HomeView's two OTA board identities. The square 1088-pixel canvas is
+    /// HomeView's two board identities. The square 1088-pixel canvas is
     /// provisional; the donor tree supplies the home idiom and 2x artwork scale.
     public static let homeAccessory17_1 = VPhoneGuestDevice(
         family: .homeView,
@@ -302,13 +316,28 @@ public struct VPhoneGuestDevice: Sendable, Equatable {
         self == .appleTV5_3
     }
 
-    /// The device whose IPSW is restored under this one, for a device Apple
-    /// ships no IPSW for: the Apple TV HD under the Apple TV 4K, whose own
-    /// device tree and userland `fw prepare` takes from its OTA. HomeView uses
-    /// the same restore base with its own board tree and full OTA. Nil for every
-    /// device restored from its own IPSW.
+    /// Whether the guest's userland is built for `arm64e.x1` (CPU subtype 12,
+    /// `FEAT_PAuth_LR` / `FEAT_CPA` / `FEAT_CSSC`): A20-era `iPhone19,*` boards.
+    public var hasArm64eX1Userland: Bool {
+        productType.hasPrefix("iPhone19,")
+    }
+
+    /// The mandatory base for devices without a native restore IPSW.
     public var restoreBase: VPhoneGuestDevice? {
-        self == .appleTV14_1 || self == .appleTV18_1 || family == .homeView ? .appleTV5_3 : nil
+        self == .appleTV14_1 || self == .appleTV18_1 ? .appleTV5_3 : nil
+    }
+
+    /// HomeView 27.2 uses the HD base for its OTA. Its 27.3 IPSW covers
+    /// both boards directly, so neither board requires that base.
+    public var otaRestoreBase: VPhoneGuestDevice? {
+        family == .homeView ? .appleTV5_3 : restoreBase
+    }
+
+    /// Prefer the guest's own identity when the supplied IPSW covers it.
+    public func restoreDevice(for productTypes: [String]) -> VPhoneGuestDevice {
+        guard !productTypes.contains(productType), let base = otaRestoreBase,
+              productTypes.contains(base.productType) else { return self }
+        return base
     }
 
     /// Initial headless bring-up canvas, not the physical stereo display.

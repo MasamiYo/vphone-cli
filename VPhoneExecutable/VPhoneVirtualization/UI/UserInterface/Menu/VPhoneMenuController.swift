@@ -1,6 +1,7 @@
 import AppKit
 import Dynamic
 import Foundation
+import VPhoneCoreKit
 
 // MARK: - Menu Controller
 
@@ -24,6 +25,10 @@ class VPhoneMenuController {
     }
 
     var hardwareKeyboardItem: NSMenuItem?
+    var bluetoothControllerItem: NSMenuItem?
+    var onBluetoothController: (() -> Void)? {
+        didSet { bluetoothControllerItem?.isHidden = onBluetoothController == nil }
+    }
     var softwareKeyboardItem: NSMenuItem?
     var tvControlCenterItem: NSMenuItem?
     var tvRemoteItem: NSMenuItem?
@@ -127,13 +132,10 @@ class VPhoneMenuController {
     var screenRecorder: VPhoneScreenRecorder?
     var recordingItem: NSMenuItem?
     var cameraServer: VPhoneCameraServer?
-    var cameraStatusItem: NSMenuItem?
-    var cameraSourceOffItem: NSMenuItem?
-    var cameraSourceTestPatternItem: NSMenuItem?
-    var cameraSourceVideoFileItem: NSMenuItem?
-    var cameraSourceSystemCameraItem: NSMenuItem?
-    var cameraRotationMenuItems: [NSMenuItem] = []
-    var cameraStartStopItem: NSMenuItem?
+    /// The Camera section's items, rebuilt from the source list on each change.
+    var cameraMenuItems: [NSMenuItem] = []
+    /// Saves the camera sources to this machine's config.plist.
+    var saveCameraSources: (([VPhoneCameraSource]) throws -> Void)?
     weak var captureView: VPhoneVirtualMachineView? {
         didSet {
             captureView?.onMouseCaptureChange = { [weak self] captured in

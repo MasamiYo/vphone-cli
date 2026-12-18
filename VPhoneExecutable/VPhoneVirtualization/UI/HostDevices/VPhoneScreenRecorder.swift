@@ -26,13 +26,37 @@ class VPhoneScreenRecorder {
     }
 
 
+    private enum CaptureSource {
+        case vz(VZGraphicsDisplay)
+        case hypervisor(VPhoneHypervisorBackend)
+
+        @MainActor var sizeInPixels: CGSize {
+            switch self {
+            case let .vz(display):
+                display.sizeInPixels
+            case let .hypervisor(hv):
+                {
+                    let (w, h) = hv.displaySize
+                    return CGSize(width: w, height: h)
+                }()
+            }
+        }
+
+        @MainActor var label: String {
+            switch self {
+            case .vz: "private VZGraphicsDisplay screenshots"
+            case .hypervisor: "Hypervisor PGDisplay frames"
+            }
+        }
+    }
+
     private var writer: AVAssetWriter?
     private var videoInput: AVAssetWriterInput?
     private var adaptor: AVAssetWriterInputPixelBufferAdaptor?
     private var timer: Timer?
     private var frameCount: Int64 = 0
     private var outputURL: URL?
-    private var graphicsDisplay: VZGraphicsDisplay?
+    private var captureSource: CaptureSource?
     private var screenshotInFlight = false
     private var didLogCaptureFailure = false
 
@@ -43,8 +67,8 @@ class VPhoneScreenRecorder {
     func startRecording(view: NSView) throws {
         guard !isRecording else { return }
 
-        let display = try resolveCaptureSource(for: view)
-        let captureSize = display.sizeInPixels
+        let source = try resolveCaptureSource(for: view)
+        let captureSize = source.sizeInPixels
         let width = max(Int(captureSize.width), 1)
         let height = max(Int(captureSize.height), 1)
 
@@ -78,7 +102,7 @@ class VPhoneScreenRecorder {
         self.writer = writer
         videoInput = input
         self.adaptor = adaptor
-        graphicsDisplay = display
+        captureSource = source
         frameCount = 0
         screenshotInFlight = false
         didLogCaptureFailure = false
@@ -91,7 +115,7 @@ class VPhoneScreenRecorder {
         }
 
         print(
-            "[record] started - \(url.lastPathComponent) (\(width)x\(height), source: private VZGraphicsDisplay screenshots)",
+            "[record] started - \(url.lastPathComponent) (\(width)x\(height), source: \(source.label))",
         )
     }
 
@@ -109,7 +133,7 @@ class VPhoneScreenRecorder {
         videoInput = nil
         adaptor = nil
         outputURL = nil
-        graphicsDisplay = nil
+        captureSource = nil
         screenshotInFlight = false
         didLogCaptureFailure = false
 
@@ -128,23 +152,42 @@ class VPhoneScreenRecorder {
         print("[record] guest screenshot copied to clipboard")
     }
 
-    func saveScreenshot(jpegData: Data) throws -> URL {
-        let url = screenshotOutputURL()
+    func saveScreenshot(jpegData: Data, pathExtension: String = "jpg") throws -> URL {
+        let url = screenshotOutputURL(pathExtension: pathExtension)
         return try saveScreenshot(jpegData: jpegData, to: url)
     }
 
     func saveScreenshot(jpegData: Data, to url: URL) throws -> URL {
+        if url.pathExtension.lowercased() == "png" {
+            guard let source = CGImageSourceCreateWithData(jpegData as CFData, nil),
+                  let image = CGImageSourceCreateImageAtIndex(source, 0, nil)
+            else { throw CaptureError.encodingFailed }
+            return try saveScreenshot(image: image, to: url)
+        }
         do {
-            if url.pathExtension.lowercased() == "png" {
-                guard let source = CGImageSourceCreateWithData(jpegData as CFData, nil),
-                      let image = CGImageSourceCreateImageAtIndex(source, 0, nil),
-                      let destination = CGImageDestinationCreateWithURL(url as CFURL, "public.png" as CFString, 1, nil)
-                else { throw CaptureError.encodingFailed }
-                CGImageDestinationAddImage(destination, image, nil)
-                guard CGImageDestinationFinalize(destination) else { throw CaptureError.encodingFailed }
-            } else {
-                try jpegData.write(to: url, options: .atomic)
+            try jpegData.write(to: url, options: .atomic)
+        } catch {
+            throw CaptureError.encodingFailed
+        }
+        print("[record] guest screenshot saved - \(url.path)")
+        return url
+    }
+
+    func saveScreenshot(image: CGImage) throws -> URL {
+        let url = screenshotOutputURL(pathExtension: "png")
+        return try saveScreenshot(image: image, to: url)
+    }
+
+    /// Encode the display pixels directly and publish the file only after the encoder finishes.
+    func saveScreenshot(image: CGImage, to url: URL) throws -> URL {
+        do {
+            let png = NSMutableData()
+            guard let destination = CGImageDestinationCreateWithData(png, "public.png" as CFString, 1, nil) else {
+                throw CaptureError.encodingFailed
             }
+            CGImageDestinationAddImage(destination, image, nil)
+            guard CGImageDestinationFinalize(destination) else { throw CaptureError.encodingFailed }
+            try (png as Data).write(to: url, options: .atomic)
         } catch {
             throw CaptureError.encodingFailed
         }
@@ -157,20 +200,20 @@ class VPhoneScreenRecorder {
     private func captureFrame() {
         guard let adaptor, let input = videoInput,
               input.isReadyForMoreMediaData,
-              let graphicsDisplay
+              let captureSource
         else { return }
 
-        captureGraphicsDisplayFrame(graphicsDisplay, adaptor: adaptor)
+        captureGraphicsDisplayFrame(captureSource, adaptor: adaptor)
     }
 
     private func captureGraphicsDisplayFrame(
-        _ graphicsDisplay: VZGraphicsDisplay,
+        _ source: CaptureSource,
         adaptor: AVAssetWriterInputPixelBufferAdaptor,
     ) {
         guard !screenshotInFlight else { return }
 
         screenshotInFlight = true
-        takeGraphicsScreenshot(from: graphicsDisplay) { [weak self] cgImage in
+        takeGraphicsScreenshot(from: source) { [weak self] cgImage in
             Task { @MainActor in
                 guard let self else { return }
 
@@ -193,8 +236,8 @@ class VPhoneScreenRecorder {
     }
 
     func captureStillImage(from view: NSView) async throws -> CGImage {
-        let display = try resolveCaptureSource(for: view)
-        guard let cgImage = await takeGraphicsScreenshot(from: display) else {
+        let source = try resolveCaptureSource(for: view)
+        guard let cgImage = await takeGraphicsScreenshot(from: source) else {
             throw CaptureError.captureFailed
         }
         return cgImage
@@ -230,33 +273,46 @@ class VPhoneScreenRecorder {
         frameCount += 1
     }
 
-    private func resolveCaptureSource(for view: NSView) throws -> VZGraphicsDisplay {
-        guard let vmView = view as? VPhoneVirtualMachineView,
-              let graphicsDisplay = vmView.recordingGraphicsDisplay
-        else {
+    private func resolveCaptureSource(for view: NSView) throws -> CaptureSource {
+        guard let vmView = view as? VPhoneVirtualMachineView else {
             throw CaptureError.captureFailed
         }
-
-        return graphicsDisplay
+        if let graphicsDisplay = vmView.recordingGraphicsDisplay {
+            return .vz(graphicsDisplay)
+        }
+        if let hv = vmView.hypervisorBackend {
+            return .hypervisor(hv)
+        }
+        throw CaptureError.captureFailed
     }
 
     private func takeGraphicsScreenshot(
-        from graphicsDisplay: VZGraphicsDisplay,
+        from source: CaptureSource,
         completion: @escaping (CGImage?) -> Void,
     ) {
-        VPhoneGraphicsDisplayCapture.capture(graphicsDisplay, completion: completion)
+        switch source {
+        case let .vz(graphicsDisplay):
+            VPhoneGraphicsDisplayCapture.capture(graphicsDisplay, completion: completion)
+        case let .hypervisor(hv):
+            completion(hv.captureDisplayCGImage())
+        }
     }
 
-    private func takeGraphicsScreenshot(from graphicsDisplay: VZGraphicsDisplay) async -> CGImage? {
-        await VPhoneGraphicsDisplayCapture.capture(graphicsDisplay)
+    private func takeGraphicsScreenshot(from source: CaptureSource) async -> CGImage? {
+        switch source {
+        case let .vz(graphicsDisplay):
+            await VPhoneGraphicsDisplayCapture.capture(graphicsDisplay)
+        case let .hypervisor(hv):
+            hv.captureDisplayCGImage()
+        }
     }
 
     private func recordingOutputURL() -> URL {
         desktopDirectory().appendingPathComponent("vphone-recording-\(timestampString()).mov")
     }
 
-    private func screenshotOutputURL() -> URL {
-        desktopDirectory().appendingPathComponent("vphone-screenshot-\(timestampString()).jpg")
+    private func screenshotOutputURL(pathExtension: String = "jpg") -> URL {
+        desktopDirectory().appendingPathComponent("vphone-screenshot-\(timestampString()).\(pathExtension)")
     }
 
     private func timestampString() -> String {

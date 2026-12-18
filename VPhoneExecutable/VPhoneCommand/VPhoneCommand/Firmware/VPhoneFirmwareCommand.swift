@@ -268,7 +268,7 @@ struct VPhoneFirmwarePrepareCommand: ParsableCommand {
             throw ValidationError("vphone runs \(VPhoneGuestDevice.known.map(\.productType).joined(separator: ", ")) guests, not \(device).")
         }
         if otaSource != nil || otaKey != nil,
-           VPhoneGuestDevice.named(device)?.restoreBase == nil,
+           VPhoneGuestDevice.named(device)?.otaRestoreBase == nil,
            VPhoneGuestDevice.named(device)?.family != .homePod {
             throw ValidationError("--ota-source and --ota-key require an OTA userland device, such as --device AppleTV14,1 or AudioAccessory5,1.")
         }
@@ -584,6 +584,13 @@ struct VPhoneFirmwareSetPatchesCommand: ParsableCommand {
                 "No patch declares \(unknown.joined(separator: ", ")). Run `fw patches` for the identifiers.",
             )
         }
+        let uncarried = VPhonePatchScope.uncarriedPatchMessages(
+            ids: Set(block + allow).sorted(),
+            in: FirmwarePatchSetCatalog.bundled,
+            preset: resolved,
+            presets: FirmwarePatchSetCatalog.builtInPresets,
+        )
+        guard uncarried.isEmpty else { throw ValidationError(uncarried.joined(separator: "\n")) }
         let contradictory = Set(block).intersection(allow).sorted()
         guard contradictory.isEmpty else {
             throw ValidationError(
